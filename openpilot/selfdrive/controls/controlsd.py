@@ -116,10 +116,10 @@ class Controls(ControlsExt):
     # Get which state to use for active lateral control
     _lat_active = self.get_lat_active(self.sm)
 
-    # custom-c4: left blinker always pauses lateral steering (safe manual left turns/lane changes);
-    # right blinker keeps latActive=True so modeld can apply keepRight desire (when blindspot is clear)
+    # custom-c4: pause/disengage lateral steering whenever left or right turn signal is active
+    # (driver controls all turns and lane changes cleanly; comma auto-resumes when blinker turns off)
     CC.latActive = _lat_active and not CS.steerFaultTemporary and not CS.steerFaultPermanent and \
-                   not CS.leftBlinker and \
+                   not (CS.leftBlinker or CS.rightBlinker) and \
                    (not standstill or self.CP.steerAtStandstill)
     # custom-c4: lateral-only mode — disengage longitudinal control so the driver always controls throttle/brake
     CC.longActive = False

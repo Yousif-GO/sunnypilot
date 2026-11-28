@@ -340,8 +340,6 @@ def main(demo=False):
 
   DH = DesireHelper()
   RELC = RoadEdgeLaneChangeController()
-  last_desire_state = None
-  nav_repulse_frames = 0
 
   while True:
     # Keep receiving frames until we are at least 1 frame ahead of previous extra frame
@@ -378,22 +376,6 @@ def main(demo=False):
 
     sm.update(0)
     desire = DH.desire
-    # custom-c4: initiate keepRight desire whenever right blinker is active (blindspot clear);
-    # left blinker always pauses latActive in controlsd for safe manual left turns/lane changes.
-    cs_now = sm["carState"]
-    if (desire == log.Desire.none and sm["carControl"].latActive and
-        cs_now.rightBlinker and not cs_now.leftBlinker and not cs_now.rightBlindspot):
-      desire = log.Desire.keepRight
-      # Re-pulse if model's internal desireState expired while right blinker is still on
-      if last_desire_state is not None and desire < len(last_desire_state) and last_desire_state[desire] < 0.35:
-        nav_repulse_frames += 1
-        if nav_repulse_frames >= 20:  # ~1.0s cooldown between re-pulses
-          model.prev_desire[:] = 0
-          nav_repulse_frames = 0
-      else:
-        nav_repulse_frames = 0
-    else:
-      nav_repulse_frames = 0
     is_rhd = sm["driverMonitoringState"].isRHD
     frame_id = sm["narrowRoadCameraState"].frameId
     v_ego = max(sm["carState"].vEgo, 0.)
@@ -474,7 +456,6 @@ def main(demo=False):
       modelv2_send.modelV2.big = model.chestnut
 
       desire_state = modelv2_send.modelV2.meta.desireState
-      last_desire_state = desire_state
       l_lane_change_prob = desire_state[log.Desire.laneChangeLeft]
       r_lane_change_prob = desire_state[log.Desire.laneChangeRight]
       lane_change_prob = l_lane_change_prob + r_lane_change_prob
