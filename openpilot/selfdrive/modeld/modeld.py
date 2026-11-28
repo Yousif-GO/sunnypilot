@@ -379,25 +379,22 @@ def main(demo=False):
 
     sm.update(0)
     desire = DH.desire
-    # custom-c4: feed explicit turnLeft/turnRight desire ONLY when driver confirms with matching blinker
-    # (never uses keepLeft/keepRight; time-based trigger distance prevents firing too early when crawling;
-    # re-pulses if model's 5s desire memory expires mid-turn)
+    # custom-c4: feed explicit turnRight desire ONLY when driver confirms with right blinker
+    # (left turns disabled for safety across oncoming traffic; no keepLeft/keepRight;
+    # time-based trigger distance + mid-turn re-pulse if model's 5s desire memory expires)
     cs_now = sm["carState"]
     nav_desire = log.Desire.none
     if (desire == log.Desire.none and sm.alive["navInstruction"] and sm.valid["navInstruction"] and
-        sm["carControl"].latActive and (cs_now.leftBlinker != cs_now.rightBlinker)):
+        sm["carControl"].latActive and cs_now.rightBlinker and not cs_now.leftBlinker and not cs_now.rightBlindspot):
       nav = sm["navInstruction"]
       dist = nav.maneuverDistance
       mtype = (nav.maneuverType or "").lower()
       mmod = (nav.maneuverModifier or "").lower()
       v_now = max(cs_now.vEgo, 0.0)
-      trigger_dist = min(22.0, max(8.0, v_now * 2.5))
-      is_explicit_turn = mtype in ("turn", "end of road") and "slight" not in mmod
-      if -5.0 <= dist <= trigger_dist and is_explicit_turn and v_now < 12.0:
-        if "left" in mmod and cs_now.leftBlinker and not cs_now.rightBlinker and not cs_now.leftBlindspot:
-          nav_desire = log.Desire.turnLeft
-        elif "right" in mmod and cs_now.rightBlinker and not cs_now.leftBlinker and not cs_now.rightBlindspot:
-          nav_desire = log.Desire.turnRight
+      trigger_dist = min(18.0, max(8.0, v_now * 2.5))
+      is_explicit_right_turn = mtype in ("turn", "end of road") and "right" in mmod and "slight" not in mmod
+      if -5.0 <= dist <= trigger_dist and is_explicit_right_turn and v_now < 10.0:
+        nav_desire = log.Desire.turnRight
     if nav_desire != log.Desire.none:
       desire = nav_desire
       # Re-pulse if model's internal desireState expired while still approaching/in the turn

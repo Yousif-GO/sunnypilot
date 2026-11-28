@@ -116,20 +116,18 @@ class Controls(ControlsExt):
     # Get which state to use for active lateral control
     _lat_active = self.get_lat_active(self.sm)
 
-    # custom-c4: blinkers normally pause lateral steering for manual lane changes,
-    # EXCEPT when confirming an explicit navigation turn (turnLeft/turnRight only; no keepLeft/keepRight)
+    # custom-c4: blinkers normally pause lateral steering (including ALL left turns across oncoming traffic),
+    # EXCEPT when confirming an explicit RIGHT navigation turn (no opposing lane crossed, blindspot clear)
     nav_turn_confirmed = False
     if self.sm.alive['navInstruction'] and self.sm.valid['navInstruction']:
       nav = self.sm['navInstruction']
       dist = nav.maneuverDistance
       mtype = (nav.maneuverType or "").lower()
       mmod = (nav.maneuverModifier or "").lower()
-      trigger_dist = min(22.0, max(8.0, CS.vEgo * 2.5))
-      is_explicit_turn = mtype in ("turn", "end of road") and "slight" not in mmod
-      if -5.0 <= dist <= trigger_dist and is_explicit_turn and CS.vEgo < 12.0:
-        nav_left = "left" in mmod and CS.leftBlinker and not CS.rightBlinker
-        nav_right = "right" in mmod and CS.rightBlinker and not CS.leftBlinker
-        nav_turn_confirmed = nav_left or nav_right
+      trigger_dist = min(18.0, max(8.0, CS.vEgo * 2.5))
+      is_explicit_right_turn = mtype in ("turn", "end of road") and "right" in mmod and "slight" not in mmod
+      if -5.0 <= dist <= trigger_dist and is_explicit_right_turn and CS.vEgo < 10.0:
+        nav_turn_confirmed = CS.rightBlinker and not CS.leftBlinker and not CS.rightBlindspot
 
     blinker_pause = (CS.leftBlinker or CS.rightBlinker) and not nav_turn_confirmed
     CC.latActive = _lat_active and not CS.steerFaultTemporary and not CS.steerFaultPermanent and \
