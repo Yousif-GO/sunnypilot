@@ -45,7 +45,7 @@ class Controls(ControlsExt):
 
     self.sm = messaging.SubMaster(['lateralDelay', 'vehicleParameters', 'lateralTorqueParameters', 'modelV2', 'selfdriveState',
                                    'extrinsicsCalibration', 'deviceMotion', 'longitudinalPlan', 'lateralManeuverPlan', 'carState', 'carOutput',
-                                   'driverMonitoringState', 'onroadEvents', 'driverAssistance', 'navInstruction'] + self.sm_services_ext,
+                                   'driverMonitoringState', 'onroadEvents', 'driverAssistance'] + self.sm_services_ext,
                                   poll='selfdriveState')
     self.pm = messaging.PubMaster(['carControl', 'controlsState'] + self.pm_services_ext)
 
@@ -116,22 +116,10 @@ class Controls(ControlsExt):
     # Get which state to use for active lateral control
     _lat_active = self.get_lat_active(self.sm)
 
-    # custom-c4: blinkers normally pause lateral steering (including ALL left turns across oncoming traffic),
-    # EXCEPT when confirming an explicit RIGHT navigation turn (no opposing lane crossed, blindspot clear)
-    nav_turn_confirmed = False
-    if self.sm.alive['navInstruction'] and self.sm.valid['navInstruction']:
-      nav = self.sm['navInstruction']
-      dist = nav.maneuverDistance
-      mtype = (nav.maneuverType or "").lower()
-      mmod = (nav.maneuverModifier or "").lower()
-      trigger_dist = min(18.0, max(8.0, CS.vEgo * 2.5))
-      is_explicit_right_turn = mtype in ("turn", "end of road") and "right" in mmod and "slight" not in mmod
-      if -5.0 <= dist <= trigger_dist and is_explicit_right_turn and CS.vEgo < 10.0:
-        nav_turn_confirmed = CS.rightBlinker and not CS.leftBlinker and not CS.rightBlindspot
-
-    blinker_pause = (CS.leftBlinker or CS.rightBlinker) and not nav_turn_confirmed
+    # custom-c4: left blinker always pauses lateral steering (safe manual left turns/lane changes);
+    # right blinker keeps latActive=True so modeld can apply keepRight desire (when blindspot is clear)
     CC.latActive = _lat_active and not CS.steerFaultTemporary and not CS.steerFaultPermanent and \
-                   not blinker_pause and \
+                   not CS.leftBlinker and \
                    (not standstill or self.CP.steerAtStandstill)
     # custom-c4: lateral-only mode — disengage longitudinal control so the driver always controls throttle/brake
     CC.longActive = False
