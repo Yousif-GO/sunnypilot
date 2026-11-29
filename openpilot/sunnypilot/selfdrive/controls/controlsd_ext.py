@@ -16,6 +16,7 @@ from openpilot.sunnypilot import PARAMS_UPDATE_PERIOD
 from openpilot.sunnypilot.livedelay.helpers import get_lat_delay
 from openpilot.sunnypilot.modeld_v2.modeld_base import ModelStateBase
 from openpilot.sunnypilot.selfdrive.controls.lib.blinker_pause_lateral import BlinkerPauseLateral
+from openpilot.sunnypilot.selfdrive.controls.lib.lane_turn_desire import get_lane_turn_speed_limit_ms, is_right_turn_authorized
 from openpilot.sunnypilot.selfdrive.controls.lib.latcontrol_torque_v0 import LatControlTorque as LatControlTorqueV0
 
 
@@ -26,12 +27,14 @@ class ControlsExt(ModelStateBase):
     self.params = params
     self._param_update_time: float = 0.0
     self.blinker_pause_lateral = BlinkerPauseLateral()
+    self.lane_turn_desire_enabled = self.params.get_bool("LaneTurnDesire")
+    self.lane_turn_speed_limit_ms = get_lane_turn_speed_limit_ms(self.params)
 
     cloudlog.info("controlsd_ext is waiting for CarParamsSP")
     self.CP_SP = messaging.log_from_bytes(params.get("CarParamsSP", block=True), custom.CarParamsSP)
     cloudlog.info("controlsd_ext got CarParamsSP")
 
-    self.sm_services_ext = ['radarState', 'selfdriveStateSP']
+    self.sm_services_ext = ['radarState', 'selfdriveStateSP', 'modelDataV2SP']
     self.pm_services_ext = ['carControlSP']
 
   def initialize_lateral_control(self, lac, CI, dt):
@@ -50,14 +53,29 @@ class ControlsExt(ModelStateBase):
   def get_params_sp(self, sm: messaging.SubMaster) -> None:
     if time.monotonic() - self._param_update_time > PARAMS_UPDATE_PERIOD:
       self.blinker_pause_lateral.get_params()
+      self.lane_turn_desire_enabled = self.params.get_bool("LaneTurnDesire")
+      self.lane_turn_speed_limit_ms = get_lane_turn_speed_limit_ms(self.params)
 
       if self.CP.lateralTuning.which() == 'torque':
         self.lat_delay = get_lat_delay(self.params, sm["lateralDelay"].lateralDelay)
 
       self._param_update_time = time.monotonic()
 
-  def get_lat_active(self, sm: messaging.SubMaster) -> bool:
-    if self.blinker_pause_lateral.update(sm['carState']):
+  def is_right_turn_authorized(self, sm: messaging.SubMaster) -> bool:
+    if not (sm.alive['modelDataV2SP'] and sm.valid['modelDataV2SP']):
+      return False
+    CS = sm['carState']
+    return is_right_turn_authorized(
+      self.lane_turn_desire_enabled,
+      self.lane_turn_speed_limit_ms,
+      CS.leftBlinker,
+      CS.rightBlinker,
+      CS.rightBlindspot,
+      CS.vEgo,
+    )
+
+  def get_lat_active(self, sm: messaging.SubMaster, ignore_blinker: bool = False) -> bool:
+    if not ignore_blinker and self.blinker_pause_lateral.update(sm['carState']):
       return False
 
     ss_sp = sm['selfdriveStateSP']

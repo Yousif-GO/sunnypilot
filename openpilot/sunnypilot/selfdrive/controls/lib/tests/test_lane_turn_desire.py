@@ -4,7 +4,12 @@ from openpilot.common.parameterized import parameterized
 from openpilot.common.test import OpenpilotTestCase
 
 from openpilot.selfdrive.controls.lib.desire_helper import DesireHelper, LaneChangeState, LaneChangeDirection
-from openpilot.sunnypilot.selfdrive.controls.lib.lane_turn_desire import LaneTurnController, LANE_CHANGE_SPEED_MIN
+from openpilot.sunnypilot.selfdrive.controls.controlsd_ext import ControlsExt
+from openpilot.sunnypilot.selfdrive.controls.lib.lane_turn_desire import (
+  LANE_CHANGE_SPEED_MIN,
+  LaneTurnController,
+  is_right_turn_authorized,
+)
 from openpilot.sunnypilot.selfdrive.controls.lib.auto_lane_change import AutoLaneChangeMode
 
 
@@ -13,7 +18,7 @@ TurnDirection = custom.ModelDataV2SP.TurnDirection
 
 class TestLaneTurnDesire(OpenpilotTestCase):
   @parameterized.expand([
-    (True, False, 5, False, False, TurnDirection.turnLeft),
+    (True, False, 5, False, False, TurnDirection.none),  # custom-c4: left turns stay permanently manual
     (False, True, 6, False, False, TurnDirection.turnRight),
     (True, False, 9, False, False, TurnDirection.none),
     (True, False, 7, True, False, TurnDirection.none),
@@ -36,18 +41,18 @@ class TestLaneTurnDesire(OpenpilotTestCase):
     controller.enabled = False
     controller.lane_turn_value = LANE_CHANGE_SPEED_MIN
     controller.turn_direction = TurnDirection.none
-    controller.update_lane_turn(False, False, True, False, 7)
+    controller.update_lane_turn(False, False, False, True, 7)
     assert controller.get_turn_direction() == TurnDirection.none
 
-  def test_lane_turn_overrides_lane_change(self):
+  def test_lane_turn_right_only_and_overrides_lane_change(self):
     dh = DesireHelper()
     controller = LaneTurnController(dh)
     controller.enabled = True
     controller.lane_turn_value = LANE_CHANGE_SPEED_MIN
     controller.turn_direction = TurnDirection.none
-    # left turn desire
+    # left blinker never emits turnLeft (custom-c4 right-only safety invariant)
     controller.update_lane_turn(False, False, True, False, 5)
-    assert controller.get_turn_direction() == TurnDirection.turnLeft
+    assert controller.get_turn_direction() == TurnDirection.none
     # right turn desire
     controller.update_lane_turn(False, False, False, True, 6)
     assert controller.get_turn_direction() == TurnDirection.turnRight
@@ -56,7 +61,7 @@ class TestLaneTurnDesire(OpenpilotTestCase):
     assert controller.get_turn_direction() == TurnDirection.none
 
   @parameterized.expand([
-    (8.93, TurnDirection.turnLeft),  # just below threshold
+    (8.93, TurnDirection.turnRight),  # just below threshold
     (8.96, TurnDirection.none),  # above threshold
     (8.95, TurnDirection.none),  # just above threshold
   ])
@@ -66,8 +71,36 @@ class TestLaneTurnDesire(OpenpilotTestCase):
     controller.enabled = True
     controller.lane_turn_value = LANE_CHANGE_SPEED_MIN
     controller.turn_direction = TurnDirection.none
-    controller.update_lane_turn(False, True, True, False, v_ego)
+    controller.update_lane_turn(True, False, False, True, v_ego)
     assert controller.get_turn_direction() == expected
+
+  def test_controls_ext_right_turn_authorization_fail_closed(self):
+    class FakeSM:
+      def __init__(self, alive, valid, cs):
+        self.alive = {'modelDataV2SP': alive}
+        self.valid = {'modelDataV2SP': valid}
+        self._cs = cs
+
+      def __getitem__(self, key):
+        assert key == 'carState'
+        return self._cs
+
+    ext = ControlsExt.__new__(ControlsExt)
+    ext.lane_turn_desire_enabled = True
+    ext.lane_turn_speed_limit_ms = LANE_CHANGE_SPEED_MIN
+
+    right_cs = DummyCarState(vEgo=5.0, rightBlinker=True)
+    left_cs = DummyCarState(vEgo=5.0, leftBlinker=True)
+    fast_right_cs = DummyCarState(vEgo=10.0, rightBlinker=True)
+    bsm_right_cs = DummyCarState(vEgo=5.0, rightBlinker=True, rightBlindspot=True)
+
+    assert ext.is_right_turn_authorized(FakeSM(True, True, right_cs)) is True
+    assert ext.is_right_turn_authorized(FakeSM(False, True, right_cs)) is False
+    assert ext.is_right_turn_authorized(FakeSM(True, False, right_cs)) is False
+    assert ext.is_right_turn_authorized(FakeSM(True, True, left_cs)) is False
+    assert ext.is_right_turn_authorized(FakeSM(True, True, fast_right_cs)) is False
+    assert ext.is_right_turn_authorized(FakeSM(True, True, bsm_right_cs)) is False
+    assert is_right_turn_authorized(False, LANE_CHANGE_SPEED_MIN, False, True, False, 5.0) is False
 
 
 class DummyCarState:
@@ -91,9 +124,9 @@ def set_lane_turn_params():
 
 class TestDesireHelperIntegration(OpenpilotTestCase):
   @parameterized.expand([
-    # Lane turn desire overrides lane change desire
+    # Right turn desire overrides lane change desire; left turn stays manual (none)
     (DummyCarState(vEgo=5, leftBlinker=True, rightBlinker=False, leftBlindspot=False, rightBlindspot=False), True, 1.0,
-     log.Desire.turnLeft),
+     log.Desire.none),
     (DummyCarState(vEgo=7, leftBlinker=False, rightBlinker=True, leftBlindspot=False, rightBlindspot=False), True, 1.0,
      log.Desire.turnRight),
     # Lane change desire only (no turn desires)

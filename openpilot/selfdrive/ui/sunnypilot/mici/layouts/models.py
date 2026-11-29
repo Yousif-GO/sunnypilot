@@ -99,8 +99,12 @@ class ModelsLayoutMici(NavScroller):
                                            description=tr("Adds a gentle nudge toward lane center on top of the model's own steering, stronger when " +
                                                           "lane lines are clear. Yields around obstacles. Not available with the Default model."))
 
+    self.lane_turn_toggle = BigParamControl(tr("right turn assist"), "LaneTurnDesire",
+                                            description=tr("Allows the driving model to steer low-speed right turns when the right blinker is active " +
+                                                           "and blindspot is clear. Left turns remain manual."))
+
     self.main_items = [self.current_model_info, self.select_model_btn, self.cancel_download_btn, self.refresh_btn, self.clear_cache_btn,
-                       self.blendful_toggle]
+                       self.blendful_toggle, self.lane_turn_toggle]
     self._scroller.add_widgets(self.main_items)
 
   @property
@@ -213,6 +217,7 @@ class ModelsLayoutMici(NavScroller):
   def show_event(self):
     super().show_event()
     self.blendful_toggle.refresh()
+    self.lane_turn_toggle.refresh()
 
   def _update_state(self):
     super()._update_state()

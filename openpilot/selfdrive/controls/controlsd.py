@@ -113,14 +113,14 @@ class Controls(ControlsExt):
     # Check which actuators can be enabled
     standstill = abs(CS.vEgo) <= max(self.CP.minSteerSpeed, 0.3) or CS.standstill
 
-    # Get which state to use for active lateral control
-    _lat_active = self.get_lat_active(self.sm)
-
-    # custom-c4: pause/disengage lateral steering whenever left or right turn signal is active
-    # (driver controls all turns and lane changes cleanly; comma auto-resumes when blinker turns off)
+    # custom-c4: pause lateral steering on blinkers EXCEPT when native LaneTurnDesire
+    # authorizes a low-speed right turn (blindspot clear, vEgo < LaneTurnValue, modelDataV2SP alive/valid).
+    # Left blinker ALWAYS pauses latActive (no oncoming-traffic sensing on radar-less Tesla Model Y HW3).
+    right_turn_authorized = self.is_right_turn_authorized(self.sm)
+    _lat_active = self.get_lat_active(self.sm, ignore_blinker=right_turn_authorized)
+    blinker_pause = (CS.leftBlinker or CS.rightBlinker) and not right_turn_authorized
     CC.latActive = _lat_active and not CS.steerFaultTemporary and not CS.steerFaultPermanent and \
-                   not (CS.leftBlinker or CS.rightBlinker) and \
-                   (not standstill or self.CP.steerAtStandstill)
+                   not blinker_pause and (not standstill or self.CP.steerAtStandstill)
     # custom-c4: lateral-only mode — disengage longitudinal control so the driver always controls throttle/brake
     CC.longActive = False
 
