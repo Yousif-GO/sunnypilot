@@ -9,6 +9,7 @@ from openpilot.sunnypilot.selfdrive.controls.lib.turn_confirm_controller import 
   TurnConfirmObservation,
   TurnConfirmPhase,
   TurnSide,
+  is_tesla_stalk_flash_pull,
 )
 
 
@@ -346,6 +347,91 @@ class TestTurnConfirmController(unittest.TestCase):
     self.assertEqual(cmd_live.side, TurnSide.LEFT)
     self.assertLess(cmd_live.desired_curvature, 0.0)
     self.assertGreater(cmd_live.total_yaw_deg, 0.15)
+
+  def test_tesla_stalk_flash_pull_can_decoder_hardware_frames(self):
+    # Real 2023 Model Y Bus-0 0x311 UI_warning payloads captured on Muscat drives:
+    # Auto High Beam ON idle (0x4d, b2 bit3=1) -> False
+    self.assertFalse(is_tesla_stalk_flash_pull(bytes.fromhex("34f30b00b1244d")))
+    self.assertFalse(is_tesla_stalk_flash_pull(bytes.fromhex("c7fe8b08b1244d")))
+    self.assertFalse(is_tesla_stalk_flash_pull(bytes.fromhex("74f14b02b1244d")))
+    # Auto High Beam OFF idle (0000022c--3: 0x41, b2 bit3=0) -> False
+    self.assertFalse(is_tesla_stalk_flash_pull(bytes.fromhex("69fb4301b12441")))
+    # Real left-stalk pull-back pulses (0000024f--1 at 46.6s, 47.9s, 48.5s) -> True
+    self.assertTrue(is_tesla_stalk_flash_pull(bytes.fromhex("aaf58304b12445")))
+    self.assertTrue(is_tesla_stalk_flash_pull(bytes.fromhex("a7f28304b12445")))
+    self.assertTrue(is_tesla_stalk_flash_pull(bytes.fromhex("b1f88308b12445")))
+    # Real left-stalk pull-back with left blinker ON (00000238--11 at 10.31s) -> True
+    self.assertTrue(is_tesla_stalk_flash_pull(bytes.fromhex("69f64302b12445")))
+    # Corrupted checksum or short payload -> rejected (False)
+    self.assertFalse(is_tesla_stalk_flash_pull(bytes.fromhex("abf58304b12445")))
+    self.assertFalse(is_tesla_stalk_flash_pull(bytes.fromhex("aaf58304")))
+
+  def test_stalk_pull_confirms_right_and_left_without_blinker_turning_off(self):
+    for side in (TurnSide.RIGHT, TurnSide.LEFT):
+      ctrl = TurnConfirmController()
+      rb = side == TurnSide.RIGHT
+      lb = side == TurnSide.LEFT
+      # Blinker stays continuously ON for 0.20 s -> stays in INTENT_ARMED
+      for _ in range(20):
+        cmd = ctrl.step(make_obs(v_ego=3.5, right_blinker=rb, left_blinker=lb, stalk_confirm=False))
+        self.assertEqual(cmd.phase, TurnConfirmPhase.INTENT_ARMED)
+        self.assertFalse(cmd.override_active)
+      # Fresh left-stalk pull-back rising edge while blinker stays ON -> immediate STEP_ON
+      cmd = ctrl.step(make_obs(v_ego=3.5, right_blinker=rb, left_blinker=lb, stalk_confirm=True))
+      self.assertEqual(cmd.phase, TurnConfirmPhase.STEP_ON)
+      self.assertEqual(cmd.side, side)
+      self.assertTrue(cmd.override_active)
+      self.assertTrue(cmd.hold_blinker_lat)
+
+  def test_stalk_pull_at_standstill_enters_hold_stop_then_turns_when_rolling(self):
+    ctrl = TurnConfirmController()
+    for _ in range(20):
+      cmd = ctrl.step(make_obs(v_ego=0.0, right_blinker=True, stalk_confirm=False))
+      self.assertEqual(cmd.phase, TurnConfirmPhase.INTENT_ARMED)
+    cmd_stop = ctrl.step(make_obs(v_ego=0.0, right_blinker=True, stalk_confirm=True))
+    self.assertEqual(cmd_stop.phase, TurnConfirmPhase.TURN_HOLD_STOP)
+    self.assertEqual(cmd_stop.reason, "confirmed_hold_stop")
+    # Roll forward -> transitions cleanly into STEP_ON
+    cmd_roll = ctrl.step(make_obs(v_ego=1.2, right_blinker=True, stalk_confirm=False))
+    self.assertEqual(cmd_roll.phase, TurnConfirmPhase.STEP_ON)
+    self.assertGreater(cmd_roll.desired_curvature, 0.0)
+
+  def test_accidental_stalk_pull_during_initial_blinker_flick_rejected(self):
+    # Reproduces 0000022a--18 / 00000238--11 pattern: stalk pulled 0.1s BEFORE/DURING blinker ON
+    ctrl = TurnConfirmController()
+    for _ in range(10):
+      ctrl.step(make_obs(v_ego=4.0, right_blinker=False, stalk_confirm=True))
+    for _ in range(10):
+      cmd = ctrl.step(make_obs(v_ego=4.0, right_blinker=True, stalk_confirm=True))
+      self.assertEqual(cmd.phase, TurnConfirmPhase.INTENT_ARMED)
+    # Also reject a fresh rising edge within < 0.15 s of arming
+    ctrl2 = TurnConfirmController()
+    for _ in range(5):  # 0.05 s < 0.15 s
+      ctrl2.step(make_obs(v_ego=4.0, right_blinker=True, stalk_confirm=False))
+    cmd_early = ctrl2.step(make_obs(v_ego=4.0, right_blinker=True, stalk_confirm=True))
+    self.assertEqual(cmd_early.phase, TurnConfirmPhase.INTENT_ARMED)
+
+  def test_stalk_pull_ignored_at_high_speed_or_blindspot_or_mid_turn(self):
+    # High speed (> 20 km/h) -> never confirms
+    ctrl = TurnConfirmController()
+    for _ in range(25):
+      cmd = ctrl.step(make_obs(v_ego=7.0, right_blinker=True, stalk_confirm=False))
+      self.assertEqual(cmd.phase, TurnConfirmPhase.IDLE)
+    cmd_hi = ctrl.step(make_obs(v_ego=7.0, right_blinker=True, stalk_confirm=True))
+    self.assertEqual(cmd_hi.phase, TurnConfirmPhase.IDLE)
+
+    # Extra pull mid-turn does NOT reset yaw or bypass +/-95 deg cap
+    ctrl2 = TurnConfirmController()
+    for _ in range(20):
+      ctrl2.step(make_obs(v_ego=3.0, right_blinker=True, stalk_confirm=False))
+    ctrl2.step(make_obs(v_ego=3.0, right_blinker=True, stalk_confirm=True))
+    # Rotate 50 deg right
+    for _ in range(100):
+      ctrl2.step(make_obs(v_ego=3.0, right_blinker=True, yaw_rate_rad_s=math.radians(50.0), stalk_confirm=False))
+    yaw_before = ctrl2.total_yaw_deg
+    self.assertGreater(yaw_before, 45.0)
+    cmd_extra = ctrl2.step(make_obs(v_ego=3.0, right_blinker=True, yaw_rate_rad_s=0.0, stalk_confirm=True))
+    self.assertGreaterEqual(cmd_extra.total_yaw_deg, yaw_before)
 
 
 if __name__ == "__main__":

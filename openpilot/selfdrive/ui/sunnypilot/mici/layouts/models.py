@@ -99,8 +99,8 @@ class ModelsLayoutMici(NavScroller):
                                            description=tr("Adds a gentle nudge toward lane center on top of the model's own steering, stronger when " +
                                                           "lane lines are clear. Yields around obstacles. Not available with the Default model."))
 
-    self.lane_turn_toggle = BigParamControl(tr("turn assist (2x blink)"), "LaneTurnDesire",
-                                            description=tr("1st blinker arms lane-keep below 20 km/h; 2nd same-side blinker within 1.5s confirms " +
+    self.lane_turn_toggle = BigParamControl(tr("turn assist (blink+pull)"), "LaneTurnDesire",
+                                            description=tr("Blinker ON below 20 km/h arms lane-keep; quick left-stalk pull back (or 2x blink) confirms " +
                                                            "a bounded 90 deg left/right lateral turn while driver controls pedals."))
 
     self.main_items = [self.current_model_info, self.select_model_btn, self.cancel_download_btn, self.refresh_btn, self.clear_cache_btn,

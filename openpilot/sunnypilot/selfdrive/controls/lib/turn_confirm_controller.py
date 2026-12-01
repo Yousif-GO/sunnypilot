@@ -1,14 +1,17 @@
-"""Symmetric Left & Right Double-Blinker Turn Controller (Stage 1, custom-c4).
+"""Symmetric Left & Right Blinker + Stalk-Pull Turn Controller (Stage 1, custom-c4).
 
 Human-in-the-loop lateral-only turn confirmation protocol hardware-verified on
-2023 Tesla Model Y CAN (0x311 UI_warning leftBlinker/rightBlinker):
+2023 Tesla Model Y Party CAN (0x311 UI_warning):
   1. 1st Blinker (L or R) at v <= 20 km/h (or braking straight into <= 20 km/h)
      -> INTENT_ARMED: holds uncontaminated Desire.none lane-keep (no premature turn).
-  2. 2nd Same-Side Blinker (quick OFF -> ON re-flick with OFF-gap <= 1.5 s)
-     -> TURN_CONFIRMED: driver has visually cleared cross-traffic/oncoming traffic
-     and owns throttle/brake; controller executes bounded ON -> OFF -> ON lateral
-     search steps hard-capped at +/-95 deg calibrated IMU yaw with vision road-lock
-     early exit and standstill wheel-hold support.
+  2. Confirmation (blinker stays continuously ON, OR fallback OFF->ON <= 1.5 s):
+     - Primary (Tesla A harness, ON + pull): quick left-stalk pull back
+       (0x311 UI_warning momentary high-beam flash bits: b6 & 0x0C == 0x04,
+       b2 & 0x08 == 0, valid checksum) after >= 0.15 s armed -> TURN_CONFIRMED.
+     - Fallback: quick OFF -> ON same-side blinker re-flick within <= 1.5 s.
+  3. Driver owns throttle/brake at all times; controller executes bounded
+     ON -> OFF -> ON lateral search steps hard-capped at +/-95 deg calibrated
+     IMU yaw with vision road-lock early exit and standstill wheel-hold support.
 
 Pure Python state machine with zero cereal/Params/filesystem dependencies.
 """
@@ -53,9 +56,10 @@ class TurnConfirmConfig:
   taper_band_deg: float = 15.0       # smooth linear taper over final 15 deg (80 -> 95 deg)
   taper_min_scale: float = 0.20      # floor during final degrees so car cleanly reaches cap
 
-  # Double-blinker confirmation timing (0x311 UI_warning OFF -> ON -> OFF -> ON)
+  # Confirmation timing (0x311 UI_warning stalk pull-back OR fallback OFF -> ON -> OFF -> ON)
   min_first_blink_s: float = 0.05    # reject single-frame CAN glitches before arming gap
-  reflick_window_s: float = 1.50     # max OFF-gap between 1st and 2nd blinker to confirm
+  min_stalk_confirm_arm_s: float = 0.15  # reject accidental stalk pull during initial blinker flick
+  reflick_window_s: float = 1.50     # max OFF-gap between 1st and 2nd blinker to confirm (fallback)
 
   # Speed & geometry gates
   v_init_max_ms: float = 5.56        # 20.0 km/h max speed to arm/confirm a turn
@@ -109,6 +113,26 @@ class TurnConfirmObservation:
   model_valid: bool
   lane_prob_max: float               # max(laneLineProbs[1], laneLineProbs[2])
   pos_ystd10: float                  # modelV2.position.yStd[10] (inf if unavailable)
+  stalk_confirm: bool = False        # 0x311 UI_warning momentary left-stalk pull-back (blinker stays ON)
+
+
+TESLA_UI_WARNING_ADDR = 0x311
+TESLA_UI_WARNING_CHECKSUM_BASE = (TESLA_UI_WARNING_ADDR & 0xFF) + ((TESLA_UI_WARNING_ADDR >> 8) & 0xFF)  # 0x14
+
+
+def is_tesla_stalk_flash_pull(dat: bytes) -> bool:
+  """Detect momentary left-stalk pull-back (flash-to-pass) from raw Bus-0 0x311 UI_warning bytes.
+
+  Hardware-verified across 153 Muscat 2023 Model Y segments:
+    - Auto High Beam ON idle:  b6 = 0x4d ((b6 & 0x0C) == 0x0C), b2 bit3 = 1
+    - Auto High Beam OFF idle: b6 = 0x41 ((b6 & 0x0C) == 0x00), b2 bit3 = 0
+    - Left-stalk pull-back:    b6 = 0x45 ((b6 & 0x0C) == 0x04), b2 bit3 = 0
+  """
+  if len(dat) < 7:
+    return False
+  if ((sum(dat[1:7]) + TESLA_UI_WARNING_CHECKSUM_BASE) & 0xFF) != dat[0]:
+    return False
+  return (dat[6] & 0x0C) == 0x04 and (dat[2] & 0x08) == 0
 
 
 @dataclass(frozen=True)
@@ -151,6 +175,7 @@ class TurnConfirmController:
     self._evasion_s = 0.0
     self._painted_lock_s = 0.0
     self._unpainted_lock_s = 0.0
+    self._prev_stalk_confirm = False
     self._reason = "idle"
 
   def _cmd(self, obs: TurnConfirmObservation, *, override_active: bool, hold_blinker_lat: bool,
@@ -324,6 +349,14 @@ class TurnConfirmController:
                      desired_curvature=cmd_curv, reason=f"step_on_{side_tag}_{self.step_index}")
 
   def step(self, obs: TurnConfirmObservation) -> TurnConfirmCommand:
+    stalk_now = bool(obs.stalk_confirm)
+    stalk_rising = stalk_now and not self._prev_stalk_confirm
+    try:
+      return self._step_inner(obs, stalk_rising)
+    finally:
+      self._prev_stalk_confirm = stalk_now
+
+  def _step_inner(self, obs: TurnConfirmObservation, stalk_rising: bool) -> TurnConfirmCommand:
     cfg = self.cfg
     model_curv = self._safe_model_curv(obs)
     active_side, hazards = self._blinker_side(obs)
@@ -433,7 +466,7 @@ class TurnConfirmController:
 
       self._arm(active_side)
 
-    # 9. INTENT_ARMED -> hold clean Desire.none lane-keep waiting for 2nd blinker re-flick
+    # 9. INTENT_ARMED -> hold clean Desire.none lane-keep waiting for left-stalk pull-back (ON + pull) or 2x blink
     if self.phase == TurnConfirmPhase.INTENT_ARMED:
       if active_side != self.side:
         self._arm(active_side)
@@ -444,9 +477,21 @@ class TurnConfirmController:
       if self._check_armed_manual_steer(obs):
         return self._abort(obs, "armed_manual_steer", phase=TurnConfirmPhase.MANUAL_PAUSED)
       self._armed_on_s += obs.dt
-      side_tag = "right" if self.side == TurnSide.RIGHT else "left"
-      return self._cmd(obs, override_active=False, hold_blinker_lat=True,
-                       desired_curvature=model_curv, reason=f"armed_{side_tag}_wait_confirm")
+
+      # Primary confirmation: fresh left-stalk pull-back rising edge while blinker stays continuously ON
+      if stalk_rising and (self._armed_on_s + 1e-9 >= cfg.min_stalk_confirm_arm_s):
+        if abs(obs.current_curvature) > cfg.max_arm_curvature:
+          return self._abort(obs, "wheel_already_turned", phase=TurnConfirmPhase.MANUAL_PAUSED)
+        at_stop = obs.v_ego < cfg.v_hold_min_ms
+        self._start_confirmed_turn(obs.current_curvature, at_standstill=at_stop)
+        if at_stop:
+          return self._cmd(obs, override_active=True, hold_blinker_lat=True,
+                           desired_curvature=obs.current_curvature, reason="confirmed_hold_stop")
+        # Fall through to Section 10 (STEP_ON) on this exact tick for zero lag!
+      else:
+        side_tag = "right" if self.side == TurnSide.RIGHT else "left"
+        return self._cmd(obs, override_active=False, hold_blinker_lat=True,
+                         desired_curvature=model_curv, reason=f"armed_{side_tag}_wait_confirm")
 
     # 10. Confirmed / Active phases (TURN_HOLD_STOP, STEP_ON, STEP_OFF): run all active safety guards
     if active_side != self.side:

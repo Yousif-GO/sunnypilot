@@ -20,10 +20,13 @@ from openpilot.sunnypilot.selfdrive.controls.lib.blinker_pause_lateral import Bl
 from openpilot.sunnypilot.selfdrive.controls.lib.lane_turn_desire import get_lane_turn_speed_limit_ms, is_right_turn_authorized
 from openpilot.sunnypilot.selfdrive.controls.lib.latcontrol_torque_v0 import LatControlTorque as LatControlTorqueV0
 from openpilot.sunnypilot.selfdrive.controls.lib.turn_confirm_controller import (
+  TESLA_UI_WARNING_ADDR,
+  TESLA_UI_WARNING_CHECKSUM_BASE,
   TurnConfirmCommand,
   TurnConfirmController,
   TurnConfirmObservation,
   TurnConfirmPhase,
+  is_tesla_stalk_flash_pull,
 )
 
 
@@ -38,6 +41,9 @@ class ControlsExt(ModelStateBase):
     self.lane_turn_speed_limit_ms = get_lane_turn_speed_limit_ms(self.params)
     self.turn_confirm = TurnConfirmController()
     self._prev_turn_confirm_phase = TurnConfirmPhase.IDLE
+    self._tesla_can_sock = messaging.sub_sock('can') if self.CP.brand == "tesla" else None
+    self._tesla_stalk_confirm = False
+    self._tesla_stalk_last_t = -math.inf
 
     cloudlog.info("controlsd_ext is waiting for CarParamsSP")
     self.CP_SP = messaging.log_from_bytes(params.get("CarParamsSP", block=True), custom.CarParamsSP)
@@ -83,11 +89,32 @@ class ControlsExt(ModelStateBase):
       CS.vEgo,
     )
 
+  def _poll_tesla_stalk_confirm(self) -> bool:
+    """Drain live Party CAN 0x311 UI_warning non-blockingly to detect left-stalk pull-back."""
+    can_sock = getattr(self, "_tesla_can_sock", None)
+    if can_sock is None:
+      return False
+    now = time.monotonic()
+    saw_pulse = False
+    for can_msg in messaging.drain_sock(can_sock, wait_for_one=False):
+      for c in can_msg.can:
+        if c.src == 0 and c.address == TESLA_UI_WARNING_ADDR:
+          dat = bytes(c.dat)
+          if len(dat) >= 7 and ((sum(dat[1:7]) + TESLA_UI_WARNING_CHECKSUM_BASE) & 0xFF) == dat[0]:
+            self._tesla_stalk_last_t = now
+            self._tesla_stalk_confirm = is_tesla_stalk_flash_pull(dat)
+            if self._tesla_stalk_confirm:
+              saw_pulse = True
+    if now - self._tesla_stalk_last_t > 0.5:
+      self._tesla_stalk_confirm = False
+    return bool(saw_pulse or self._tesla_stalk_confirm)
+
   def update_turn_confirm(self, sm: messaging.SubMaster, dt: float, lat_ready: bool,
                           current_curvature: float, calibrated_pose) -> TurnConfirmCommand:
     CS = sm['carState']
     model_v2 = sm['modelV2']
     model_valid = bool(sm.alive['modelV2'] and sm.valid['modelV2'])
+    stalk_confirm = self._poll_tesla_stalk_confirm()
 
     # Prefer calibrated 100 Hz IMU yaw rate (+ = right, - = left); fallback to kinematic v * curvature
     yaw_rate_rad_s = float(CS.vEgo * current_curvature)
@@ -118,6 +145,7 @@ class ControlsExt(ModelStateBase):
       model_valid=model_valid,
       lane_prob_max=lane_prob_max,
       pos_ystd10=pos_ystd10,
+      stalk_confirm=stalk_confirm,
     )
     cmd = self.turn_confirm.step(obs)
     if cmd.phase != self._prev_turn_confirm_phase:
