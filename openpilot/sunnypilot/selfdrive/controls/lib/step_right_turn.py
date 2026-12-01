@@ -25,22 +25,23 @@ class StepTurnPhase(Enum):
 @dataclass(frozen=True)
 class StepTurnConfig:
   enabled: bool = True
-  # Balanced profile (Tesla Model Y L=2.89m, steerRatio~13 -> ~258 deg wheel, R_eff~11.6m)
-  kappa_on: float = 0.120            # 1/m target right-turn curvature during STEP_ON
+  # v2 Muscat-calibrated profile (Tesla Model Y L=2.89m, steerRatio~13 -> ~205 deg wheel, matching 0000024b human turns)
+  kappa_on: float = 0.095            # 1/m target right-turn curvature during STEP_ON (~205 deg wheel)
   max_off_kappa: float = 0.035       # 1/m (~75 deg) upper clamp on curvature during STEP_OFF search
-  step_yaw_deg: float = 30.0         # clockwise yaw rotation per STEP_ON pulse
-  off_dist_m: float = 1.5            # forward roll distance per STEP_OFF search phase
+  step_yaw_deg: float = 25.0         # clockwise yaw rotation per STEP_ON pulse
+  off_dist_m: float = 1.2            # forward roll distance per STEP_OFF search phase
   max_total_yaw_deg: float = 90.0    # HARD CAP on cumulative yaw from initialization
   near_cap_yaw_deg: float = 88.0     # do not start another STEP_OFF/STEP_ON cycle above this
   taper_band_deg: float = 15.0       # linearly taper kappa_on over the last 15 deg (75 -> 90 deg)
   taper_min_scale: float = 0.20      # floor during final degrees so car cleanly reaches 90 deg (no Zeno stall)
 
   # Speed & geometry gates
-  v_init_max_ms: float = 4.5         # ~16.2 km/h max speed to arm/initiate a step turn
+  v_init_max_ms: float = 5.0         # 18.0 km/h max speed to arm/initiate a step turn
   v_abort_ms: float = 7.0            # ~25.2 km/h speed runaway abort
   v_hold_min_ms: float = 0.5         # ~1.8 km/h standstill freeze threshold
-  max_arm_curvature: float = 0.020   # ~43 deg wheel; refuse arming if already mid-turn (e.g. slip lane)
-  ramp_s: float = 0.30               # smooth linear ramp duration across STEP_ON <-> STEP_OFF
+  max_arm_curvature: float = 0.020   # ~43 deg wheel; refuse arming if already mid-turn
+  high_speed_turn_curvature: float = 0.012  # ~26 deg wheel; latch ABORTED above v_init_max only if actually curving (slip lanes)
+  ramp_s: float = 0.65               # smooth linear ramp duration across STEP_ON <-> STEP_OFF (no sudden 200 deg/s snap)
 
   # Option B right-nudge trigger (calibrated to Tesla Model Y EPAS3S torsion bar)
   require_right_nudge: bool = True
@@ -49,11 +50,11 @@ class StepTurnConfig:
   right_nudge_neutral_nm: float = -0.40
   right_nudge_debounce_s: float = 0.06
 
-  # Feather-light left-touch abort (rejects Tesla 10-30ms +0.6Nm EPAS noise, 5-10x lighter than hands_on_level>=3)
-  left_abort_torque_nm: float = 0.90
+  # Feather-light left-touch abort (above +0.91 Nm EPAS rapid-spin inertia seen on 0000024b seg 7, still 4-8x lighter than hands_on_level>=3)
+  left_abort_torque_nm: float = 1.15
   left_abort_instant_nm: float = 1.80
   left_abort_pressed_nm: float = 0.50
-  left_abort_debounce_s: float = 0.06
+  left_abort_debounce_s: float = 0.08
 
   # Vision road-lock detector (active during STEP_OFF)
   painted_lock_min_yaw_deg: float = 50.0
@@ -71,7 +72,7 @@ class StepTurnConfig:
   vision_evasion_s: float = 0.10
   max_active_time_s: float = 25.0      # moving time budget (allows slow ~3 km/h residential creep)
   max_wall_time_s: float = 60.0        # total elapsed budget including traffic stops
-  max_total_dist_m: float = 25.0       # hard distance budget
+  max_total_dist_m: float = 35.0       # hard distance budget (headroom for softer 0.095 1/m + 0.65s ramps)
   max_dt_s: float = 0.20               # reject stale dt
 
 
@@ -261,10 +262,10 @@ class StepRightTurnController:
       return self._cmd(obs, override_active=False, hold_blinker_lat=True,
                        desired_curvature=model_curv, reason=self._reason)
 
-    # 6. IDLE -> evaluate arming (never arm during high-speed manual lane changes or slip lanes!)
+    # 6. IDLE -> evaluate arming (allow early straight blinker approaches; latch ABORTED only on high-speed curves/slip lanes)
     if self.phase == StepTurnPhase.IDLE:
       if obs.v_ego > cfg.v_init_max_ms:
-        if obs.steering_pressed or abs(obs.current_curvature) > cfg.max_arm_curvature:
+        if abs(obs.current_curvature) > cfg.high_speed_turn_curvature:
           return self._abort(obs, "high_speed_manual_steer")
         return self._cmd(obs, override_active=False, hold_blinker_lat=False,
                          desired_curvature=model_curv, reason="speed_above_init_max")

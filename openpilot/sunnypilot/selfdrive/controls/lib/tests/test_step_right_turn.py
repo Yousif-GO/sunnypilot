@@ -100,8 +100,10 @@ class TestStepRightTurnController(unittest.TestCase):
     self.assertEqual(cmd.reason, "yaw_cap_90deg")
     self.assertFalse(cmd.override_active)
     self.assertTrue(cmd.hold_blinker_lat)
-    # Must alternate ON -> OFF -> ON -> OFF -> ON -> LOCKED
+    # Must alternate 25 deg ON / 1.2 m OFF across 4 steps -> LOCKED at 90 deg hard cap
     self.assertEqual(phases_seen, [
+      StepTurnPhase.STEP_ON,
+      StepTurnPhase.STEP_OFF,
       StepTurnPhase.STEP_ON,
       StepTurnPhase.STEP_OFF,
       StepTurnPhase.STEP_ON,
@@ -109,14 +111,14 @@ class TestStepRightTurnController(unittest.TestCase):
       StepTurnPhase.STEP_ON,
       StepTurnPhase.LOCKED,
     ])
-    self.assertEqual(steps_seen, {1, 2, 3})
+    self.assertEqual(steps_seen, {1, 2, 3, 4})
     self.assertGreaterEqual(math.degrees(psi), 89.5)
     self.assertLessEqual(math.degrees(psi), 92.5)
-    # Verify realistic Muscat 90-degree corner footprint (~10-14m)
-    self.assertGreater(x, 8.0)
-    self.assertLess(x, 15.0)
-    self.assertGreater(y, 9.0)
-    self.assertLess(y, 16.0)
+    # Verify realistic Muscat 90-degree corner footprint (~12-20m with softer 0.095 1/m + 0.65s ramps)
+    self.assertGreater(x, 10.0)
+    self.assertLess(x, 22.0)
+    self.assertGreater(y, 10.0)
+    self.assertLess(y, 22.0)
 
     # Stays latched LOCKED while blinker remains ON (never triggers a second turn!)
     for _ in range(50):
@@ -137,8 +139,8 @@ class TestStepRightTurnController(unittest.TestCase):
 
     for _ in range(1200):
       yaw_rate = v * curv
-      # Once past 60 deg (Step 2 OFF), simulated camera sees crisp painted lanes & straight model path
-      sees_new_road = ctrl.total_yaw_deg >= 58.0
+      # Once past 50 deg (Step 2 OFF), simulated camera sees crisp painted lanes & straight model path
+      sees_new_road = ctrl.total_yaw_deg >= 50.0
       cmd = ctrl.step(make_obs(
         v_ego=v,
         yaw_rate_rad_s=yaw_rate,
@@ -156,7 +158,7 @@ class TestStepRightTurnController(unittest.TestCase):
     assert locked_cmd is not None
     self.assertEqual(locked_cmd.reason, "road_lock_painted")
     self.assertLess(locked_cmd.total_yaw_deg, 75.0)
-    self.assertEqual(locked_cmd.step_index, 2)
+    self.assertIn(locked_cmd.step_index, (2, 3))
 
   def test_early_road_lock_unpainted_muscat_road_in_step_off(self):
     ctrl = StepRightTurnController(StepTurnConfig(step_yaw_deg=35.0))
@@ -220,16 +222,16 @@ class TestStepRightTurnController(unittest.TestCase):
     ctrl = StepRightTurnController()
     prime_and_trigger(ctrl, v_ego=2.5)
 
-    # Brief 30ms +0.75 Nm EPAS inertia noise does NOT false-abort
-    for _ in range(3):
-      cmd = ctrl.step(make_obs(v_ego=2.5, steering_torque=0.75, yaw_rate_rad_s=0.2))
+    # +0.91 Nm EPAS rapid-spin inertia noise (measured on 0000024b seg 7) does NOT false-abort
+    for _ in range(15):
+      cmd = ctrl.step(make_obs(v_ego=2.5, steering_torque=0.95, yaw_rate_rad_s=0.2))
       self.assertEqual(cmd.phase, StepTurnPhase.STEP_ON)
     cmd = ctrl.step(make_obs(v_ego=2.5, steering_torque=0.1, yaw_rate_rad_s=0.2))
     self.assertEqual(cmd.phase, StepTurnPhase.STEP_ON)
 
-    # Sustained light leftward touch (+1.0 Nm for 60ms) aborts immediately and pauses latActive
-    for _ in range(6):
-      cmd = ctrl.step(make_obs(v_ego=2.5, steering_torque=1.0, yaw_rate_rad_s=0.2))
+    # Sustained light leftward touch (+1.20 Nm for 80ms) aborts immediately and pauses latActive
+    for _ in range(8):
+      cmd = ctrl.step(make_obs(v_ego=2.5, steering_torque=1.20, yaw_rate_rad_s=0.2))
     self.assertEqual(cmd.phase, StepTurnPhase.ABORTED)
     self.assertEqual(cmd.reason, "left_touch_abort")
     self.assertFalse(cmd.override_active)
@@ -244,6 +246,25 @@ class TestStepRightTurnController(unittest.TestCase):
     # Clearing blinker resets cleanly
     cmd3 = ctrl.step(make_obs(right_blinker=False))
     self.assertEqual(cmd3.phase, StepTurnPhase.IDLE)
+
+  def test_early_blinker_straight_approach_arms_below_18kph(self):
+    ctrl = StepRightTurnController()
+    # Mimic 0000024b segs 2/4/6: flick right blinker early at 35 km/h while holding wheel straight (-3 deg)
+    for _ in range(50):
+      cmd = ctrl.step(make_obs(v_ego=9.5, steering_pressed=True, steering_torque=-1.3, current_curvature=0.0015))
+      self.assertEqual(cmd.phase, StepTurnPhase.IDLE)
+      self.assertFalse(cmd.hold_blinker_lat)
+
+    # Brake straight down to 14 km/h -> arms cleanly without premature high_speed_manual_steer abort!
+    for _ in range(10):
+      cmd = ctrl.step(make_obs(v_ego=3.9, steering_pressed=False, steering_torque=0.0, current_curvature=0.001))
+      self.assertEqual(cmd.phase, StepTurnPhase.ARMED)
+      self.assertTrue(cmd.hold_blinker_lat)
+
+    # Light right nudge at corner mouth now triggers STEP_ON
+    for _ in range(7):
+      cmd = ctrl.step(make_obs(v_ego=3.5, steering_torque=-0.75, current_curvature=0.001))
+    self.assertEqual(cmd.phase, StepTurnPhase.STEP_ON)
 
   def test_instant_left_tug_and_vision_left_evasion_abort(self):
     ctrl = StepRightTurnController()
