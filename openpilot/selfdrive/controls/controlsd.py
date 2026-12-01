@@ -113,14 +113,14 @@ class Controls(ControlsExt):
     # Check which actuators can be enabled
     standstill = abs(CS.vEgo) <= max(self.CP.minSteerSpeed, 0.3) or CS.standstill
 
-    # custom-c4: pause lateral steering on blinkers EXCEPT when StepRightTurnController
-    # holds lateral control for a low-speed right turn (LaneTurnDesire toggle, Option B right nudge,
-    # bounded ON -> OFF -> ON search capped at 90 deg yaw). Left blinker ALWAYS pauses latActive.
+    # custom-c4 (Stage 1): pause lateral steering on blinkers EXCEPT when TurnConfirmController
+    # holds lateral control for double-blinker confirmed low-speed turns (1st blinker = arm Desire.none,
+    # 2nd same-side blinker within 1.5s = confirm bounded +/-95 deg Left/Right turn; driver owns pedals).
     lat_ready = self.get_lat_active(self.sm, ignore_blinker=True) and not CS.steerFaultTemporary and \
                 not CS.steerFaultPermanent and (not standstill or self.CP.steerAtStandstill)
-    step_turn_cmd = self.update_step_right_turn(self.sm, DT_CTRL, lat_ready, self.curvature, self.calibrated_pose)
-    _lat_active = self.get_lat_active(self.sm, ignore_blinker=step_turn_cmd.hold_blinker_lat)
-    blinker_pause = (CS.leftBlinker or CS.rightBlinker) and not step_turn_cmd.hold_blinker_lat
+    turn_cmd = self.update_turn_confirm(self.sm, DT_CTRL, lat_ready, self.curvature, self.calibrated_pose)
+    _lat_active = self.get_lat_active(self.sm, ignore_blinker=turn_cmd.hold_blinker_lat)
+    blinker_pause = (CS.leftBlinker or CS.rightBlinker) and not turn_cmd.hold_blinker_lat
     CC.latActive = _lat_active and not CS.steerFaultTemporary and not CS.steerFaultPermanent and \
                    not blinker_pause and (not standstill or self.CP.steerAtStandstill)
     # custom-c4: lateral-only mode — disengage longitudinal control so the driver always controls throttle/brake
@@ -145,8 +145,8 @@ class Controls(ControlsExt):
 
     # Steering PID loop and lateral MPC
     # Reset desired curvature to current to avoid violating the limits on engage
-    if CC.latActive and step_turn_cmd.override_active:
-      new_desired_curvature = step_turn_cmd.desired_curvature
+    if CC.latActive and turn_cmd.override_active:
+      new_desired_curvature = turn_cmd.desired_curvature
     elif self.sm.valid['lateralManeuverPlan']:
       new_desired_curvature = self.sm['lateralManeuverPlan'].desiredCurvature if CC.latActive else self.curvature
     else:

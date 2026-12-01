@@ -1,0 +1,352 @@
+import math
+from types import SimpleNamespace
+import unittest
+
+from openpilot.sunnypilot.selfdrive.controls.controlsd_ext import ControlsExt
+from openpilot.sunnypilot.selfdrive.controls.lib.turn_confirm_controller import (
+  TurnConfirmConfig,
+  TurnConfirmController,
+  TurnConfirmObservation,
+  TurnConfirmPhase,
+  TurnSide,
+)
+
+
+def make_obs(**overrides) -> TurnConfirmObservation:
+  base = dict(
+    dt=0.01,
+    enabled=True,
+    lat_ready=True,
+    v_ego=2.8,  # ~10.1 km/h
+    yaw_rate_rad_s=0.0,
+    current_curvature=0.0,
+    left_blinker=False,
+    right_blinker=False,
+    left_blindspot=False,
+    right_blindspot=False,
+    steering_pressed=False,
+    steering_torque=0.0,
+    model_curvature=0.0,
+    model_valid=True,
+    lane_prob_max=0.02,
+    pos_ystd10=0.14,
+  )
+  base.update(overrides)
+  return TurnConfirmObservation(**base)
+
+
+def double_blink_confirm(ctrl: TurnConfirmController, side: TurnSide, v_ego: float = 2.8,
+                         on1_ticks: int = 20, gap_ticks: int = 40):
+  """Simulate 1st blinker ON -> brief OFF gap (<= 1.5s) -> 2nd same-side blinker ON."""
+  rb = side == TurnSide.RIGHT
+  lb = side == TurnSide.LEFT
+  for _ in range(on1_ticks):
+    cmd = ctrl.step(make_obs(v_ego=v_ego, right_blinker=rb, left_blinker=lb))
+    assert cmd.phase == TurnConfirmPhase.INTENT_ARMED
+    assert cmd.override_active is False
+    assert cmd.hold_blinker_lat is True
+  for _ in range(gap_ticks):
+    cmd = ctrl.step(make_obs(v_ego=v_ego, right_blinker=False, left_blinker=False))
+    assert cmd.phase == TurnConfirmPhase.REFLICK_GAP
+    assert cmd.override_active is False
+  return ctrl.step(make_obs(v_ego=v_ego, right_blinker=rb, left_blinker=lb))
+
+
+class TestTurnConfirmController(unittest.TestCase):
+  def test_single_blinker_left_or_right_only_arms_never_turns(self):
+    for side in (TurnSide.RIGHT, TurnSide.LEFT):
+      ctrl = TurnConfirmController()
+      rb = side == TurnSide.RIGHT
+      lb = side == TurnSide.LEFT
+      # Even waiting 30 seconds at a stop line or slow approach NEVER turns on 1st blinker
+      for _ in range(3000):
+        cmd = ctrl.step(make_obs(v_ego=2.5, right_blinker=rb, left_blinker=lb, model_curvature=0.002))
+        self.assertEqual(cmd.phase, TurnConfirmPhase.INTENT_ARMED)
+        self.assertEqual(cmd.side, side)
+        self.assertTrue(cmd.hold_blinker_lat)
+        self.assertFalse(cmd.override_active)
+        self.assertAlmostEqual(cmd.desired_curvature, 0.002)
+
+  def test_reflick_window_expiry_and_opposite_side_rearm(self):
+    ctrl = TurnConfirmController()
+    # 1st right blinker ON (0.3s) -> OFF for 1.6s (> 1.5s window) -> 2nd right blinker only re-arms
+    for _ in range(30):
+      ctrl.step(make_obs(right_blinker=True))
+    for _ in range(160):
+      ctrl.step(make_obs())
+    self.assertEqual(ctrl.phase, TurnConfirmPhase.IDLE)
+    cmd = ctrl.step(make_obs(right_blinker=True))
+    self.assertEqual(cmd.phase, TurnConfirmPhase.INTENT_ARMED)
+    self.assertFalse(cmd.override_active)
+
+    # Opposite side during REFLICK_GAP re-arms new side, never confirms old side
+    for _ in range(10):
+      ctrl.step(make_obs(right_blinker=True))
+    for _ in range(20):
+      ctrl.step(make_obs())
+    self.assertEqual(ctrl.phase, TurnConfirmPhase.REFLICK_GAP)
+    cmd_opp = ctrl.step(make_obs(left_blinker=True))
+    self.assertEqual(cmd_opp.phase, TurnConfirmPhase.INTENT_ARMED)
+    self.assertEqual(cmd_opp.side, TurnSide.LEFT)
+    self.assertFalse(cmd_opp.override_active)
+
+  def test_full_right_turn_double_blink_bicycle_sim_capped_at_95_deg(self):
+    ctrl = TurnConfirmController()
+    cmd = double_blink_confirm(ctrl, TurnSide.RIGHT, v_ego=2.8)
+    self.assertEqual(cmd.phase, TurnConfirmPhase.STEP_ON)
+    self.assertEqual(cmd.side, TurnSide.RIGHT)
+
+    v = 2.8
+    curv = 0.0
+    x = y = psi = 0.0
+    phases_seen = [cmd.phase]
+    for _ in range(2000):
+      curv += (cmd.desired_curvature - curv) * (0.01 / 0.15)
+      psi += v * curv * 0.01
+      x += v * math.cos(psi) * 0.01
+      y += v * math.sin(psi) * 0.01
+      cmd = ctrl.step(make_obs(
+        v_ego=v, yaw_rate_rad_s=v * curv, current_curvature=curv,
+        right_blinker=True, lane_prob_max=0.02, pos_ystd10=0.15,
+      ))
+      if phases_seen[-1] != cmd.phase:
+        phases_seen.append(cmd.phase)
+      if cmd.phase == TurnConfirmPhase.LOCKED:
+        break
+
+    self.assertEqual(cmd.phase, TurnConfirmPhase.LOCKED)
+    self.assertEqual(cmd.reason, "yaw_cap_95deg")
+    self.assertIn(TurnConfirmPhase.STEP_OFF, phases_seen)
+    self.assertGreaterEqual(math.degrees(psi), 94.5)
+    self.assertLessEqual(math.degrees(psi), 97.0)
+    self.assertGreater(x, 10.0)
+    self.assertGreater(y, 12.0)
+
+  def test_full_left_turn_double_blink_bicycle_sim_capped_at_minus_95_deg(self):
+    ctrl = TurnConfirmController()
+    cmd = double_blink_confirm(ctrl, TurnSide.LEFT, v_ego=3.0)
+    self.assertEqual(cmd.phase, TurnConfirmPhase.STEP_ON)
+    self.assertEqual(cmd.side, TurnSide.LEFT)
+    self.assertLess(cmd.desired_curvature, 0.0)
+
+    v = 3.0
+    curv = 0.0
+    x = y = psi = 0.0
+    phases_seen = [cmd.phase]
+    min_curv = 0.0
+    for _ in range(2500):
+      curv += (cmd.desired_curvature - curv) * (0.01 / 0.15)
+      min_curv = min(min_curv, curv)
+      psi += v * curv * 0.01
+      x += v * math.cos(psi) * 0.01
+      y += v * math.sin(psi) * 0.01
+      cmd = ctrl.step(make_obs(
+        v_ego=v, yaw_rate_rad_s=v * curv, current_curvature=curv,
+        left_blinker=True, lane_prob_max=0.02, pos_ystd10=0.15,
+      ))
+      if phases_seen[-1] != cmd.phase:
+        phases_seen.append(cmd.phase)
+      if cmd.phase == TurnConfirmPhase.LOCKED:
+        break
+
+    self.assertEqual(cmd.phase, TurnConfirmPhase.LOCKED)
+    self.assertEqual(cmd.reason, "yaw_cap_95deg")
+    self.assertIn(TurnConfirmPhase.STEP_OFF, phases_seen)
+    # Left turn uses negative curvature (~-0.075) and negative yaw (~-95 deg)
+    self.assertLess(min_curv, -0.060)
+    self.assertGreater(min_curv, -0.085)
+    self.assertLessEqual(math.degrees(psi), -94.5)
+    self.assertGreaterEqual(math.degrees(psi), -97.0)
+    # Wider left-turn intersection arc (x > 13m, y < -15m)
+    self.assertGreater(x, 13.0)
+    self.assertLess(y, -15.0)
+
+  def test_confirm_from_full_stop_holds_straight_then_rolls_into_turn(self):
+    ctrl = TurnConfirmController()
+    # Driver stopped at red light / STOP sign (v = 0.0), does 2x left blinker confirm
+    cmd = double_blink_confirm(ctrl, TurnSide.LEFT, v_ego=0.0)
+    self.assertEqual(cmd.phase, TurnConfirmPhase.TURN_HOLD_STOP)
+    self.assertEqual(cmd.reason, "confirmed_hold_stop")
+    self.assertTrue(cmd.override_active)
+    self.assertTrue(cmd.hold_blinker_lat)
+    self.assertAlmostEqual(cmd.desired_curvature, 0.0)  # zero dry-steering at standstill
+
+    # Hold stopped for 3 seconds -> wheels stay straight, timers stay clean
+    for _ in range(300):
+      cmd = ctrl.step(make_obs(v_ego=0.0, left_blinker=True))
+      self.assertEqual(cmd.phase, TurnConfirmPhase.TURN_HOLD_STOP)
+      self.assertAlmostEqual(cmd.desired_curvature, 0.0)
+
+    # Driver releases brake and rolls (v = 1.5 m/s) -> smoothly begins STEP_ON left turn
+    cmd_roll = ctrl.step(make_obs(v_ego=1.5, left_blinker=True))
+    self.assertEqual(cmd_roll.phase, TurnConfirmPhase.STEP_ON)
+    self.assertEqual(cmd_roll.step_index, 1)
+    self.assertLess(cmd_roll.desired_curvature, 0.0)
+
+  def test_armed_manual_steer_yields_in_either_direction(self):
+    # Right blinker armed, driver chooses to manually steer RIGHT -> yields cleanly (no wheel fight!)
+    ctrl = TurnConfirmController()
+    for _ in range(10):
+      ctrl.step(make_obs(right_blinker=True))
+    for _ in range(8):
+      cmd = ctrl.step(make_obs(right_blinker=True, steering_torque=-1.25))
+    self.assertEqual(cmd.phase, TurnConfirmPhase.MANUAL_PAUSED)
+    self.assertFalse(cmd.hold_blinker_lat)
+
+    # Left blinker armed, driver chooses to manually steer LEFT -> yields cleanly
+    ctrl.reset()
+    for _ in range(10):
+      ctrl.step(make_obs(left_blinker=True))
+    for _ in range(8):
+      cmd = ctrl.step(make_obs(left_blinker=True, steering_torque=+1.25))
+    self.assertEqual(cmd.phase, TurnConfirmPhase.MANUAL_PAUSED)
+    self.assertFalse(cmd.hold_blinker_lat)
+
+  def test_symmetric_opposite_torque_abort_vision_evasion_bsm_and_hazards(self):
+    # RIGHT turn: +0.95 Nm EPAS noise ignored, +1.20 Nm left touch (80ms) aborts
+    ctrl = TurnConfirmController()
+    double_blink_confirm(ctrl, TurnSide.RIGHT)
+    for _ in range(15):
+      cmd = ctrl.step(make_obs(right_blinker=True, steering_torque=+0.95))
+      self.assertEqual(cmd.phase, TurnConfirmPhase.STEP_ON)
+    for _ in range(8):
+      cmd = ctrl.step(make_obs(right_blinker=True, steering_torque=+1.20))
+    self.assertEqual(cmd.phase, TurnConfirmPhase.ABORTED)
+    self.assertEqual(cmd.reason, "opposite_touch_abort")
+
+    # LEFT turn: -0.95 Nm EPAS noise ignored, -1.20 Nm right touch (80ms) aborts
+    ctrl.reset()
+    double_blink_confirm(ctrl, TurnSide.LEFT)
+    for _ in range(15):
+      cmd = ctrl.step(make_obs(left_blinker=True, steering_torque=-0.95))
+      self.assertEqual(cmd.phase, TurnConfirmPhase.STEP_ON)
+    for _ in range(8):
+      cmd = ctrl.step(make_obs(left_blinker=True, steering_torque=-1.20))
+    self.assertEqual(cmd.phase, TurnConfirmPhase.ABORTED)
+    self.assertEqual(cmd.reason, "opposite_touch_abort")
+
+    # Vision opposite-evasion during LEFT turn: modelV2 swerving RIGHT (+0.04) aborts
+    ctrl.reset()
+    double_blink_confirm(ctrl, TurnSide.LEFT)
+    for _ in range(10):
+      cmd = ctrl.step(make_obs(left_blinker=True, model_curvature=+0.04))
+    self.assertEqual(cmd.phase, TurnConfirmPhase.ABORTED)
+    self.assertEqual(cmd.reason, "vision_obstacle_evasion")
+
+    # Left BSM aborts LEFT turn; hazards abort active turn
+    ctrl.reset()
+    double_blink_confirm(ctrl, TurnSide.LEFT)
+    cmd = ctrl.step(make_obs(left_blinker=True, left_blindspot=True))
+    self.assertEqual(cmd.phase, TurnConfirmPhase.ABORTED)
+    self.assertEqual(cmd.reason, "blindspot")
+
+    ctrl.reset()
+    double_blink_confirm(ctrl, TurnSide.RIGHT)
+    cmd = ctrl.step(make_obs(left_blinker=True, right_blinker=True))
+    self.assertEqual(cmd.phase, TurnConfirmPhase.ABORTED)
+    self.assertEqual(cmd.reason, "hazards")
+
+  def test_early_road_lock_painted_left_and_unpainted_right(self):
+    # Painted exit lock on LEFT turn
+    ctrl = TurnConfirmController()
+    cmd = double_blink_confirm(ctrl, TurnSide.LEFT, v_ego=2.5)
+    curv = 0.0
+    for _ in range(1500):
+      curv += (cmd.desired_curvature - curv) * (0.01 / 0.15)
+      sees_lane = ctrl.total_yaw_deg >= 50.0
+      cmd = ctrl.step(make_obs(
+        v_ego=2.5, yaw_rate_rad_s=2.5 * curv, current_curvature=curv,
+        left_blinker=True,
+        model_curvature=-0.006 if sees_lane else 0.0,
+        lane_prob_max=0.60 if sees_lane else 0.02,
+      ))
+      if cmd.phase == TurnConfirmPhase.LOCKED:
+        break
+    self.assertEqual(cmd.phase, TurnConfirmPhase.LOCKED)
+    self.assertEqual(cmd.reason, "road_lock_painted")
+    self.assertLess(cmd.total_yaw_deg, 80.0)
+
+    # Unpainted exit lock on RIGHT turn
+    ctrl2 = TurnConfirmController(TurnConfirmConfig(step_yaw_deg=35.0))
+    cmd2 = double_blink_confirm(ctrl2, TurnSide.RIGHT, v_ego=2.5)
+    curv = 0.0
+    for _ in range(1500):
+      curv += (cmd2.desired_curvature - curv) * (0.01 / 0.15)
+      aligned = ctrl2.total_yaw_deg >= 68.0
+      cmd2 = ctrl2.step(make_obs(
+        v_ego=2.5, yaw_rate_rad_s=2.5 * curv, current_curvature=curv,
+        right_blinker=True,
+        model_curvature=0.005 if aligned else 0.0,
+        lane_prob_max=0.03,
+        pos_ystd10=0.07 if aligned else 0.15,
+      ))
+      if cmd2.phase == TurnConfirmPhase.LOCKED:
+        break
+    self.assertEqual(cmd2.phase, TurnConfirmPhase.LOCKED)
+    self.assertEqual(cmd2.reason, "road_lock_unpainted")
+
+  def test_early_blinker_straight_approach_and_slip_lane_rejection(self):
+    ctrl = TurnConfirmController()
+    # Early blinker at 35 km/h straight (-3 deg) stays IDLE, then arms below 20 km/h
+    for _ in range(50):
+      cmd = ctrl.step(make_obs(v_ego=9.5, right_blinker=True, steering_pressed=True, steering_torque=-1.3, current_curvature=0.0015))
+      self.assertEqual(cmd.phase, TurnConfirmPhase.IDLE)
+    cmd = ctrl.step(make_obs(v_ego=4.5, right_blinker=True, current_curvature=0.001))
+    self.assertEqual(cmd.phase, TurnConfirmPhase.INTENT_ARMED)
+
+    # High-speed curved slip lane (28 km/h, -30 deg) latches MANUAL_PAUSED even after slowing down
+    ctrl.reset()
+    cmd_slip = ctrl.step(make_obs(v_ego=7.8, right_blinker=True, current_curvature=0.015))
+    self.assertEqual(cmd_slip.phase, TurnConfirmPhase.MANUAL_PAUSED)
+    cmd_slow = ctrl.step(make_obs(v_ego=2.5, right_blinker=True, current_curvature=0.020))
+    self.assertEqual(cmd_slow.phase, TurnConfirmPhase.MANUAL_PAUSED)
+    self.assertFalse(cmd_slow.hold_blinker_lat)
+
+  def test_controls_ext_adapter_double_blink_left_and_fail_closed(self):
+    class FakeSM:
+      def __init__(self, alive, valid, cs, mv):
+        self.alive = {'modelV2': alive}
+        self.valid = {'modelV2': valid}
+        self._data = {'carState': cs, 'modelV2': mv}
+
+      def __getitem__(self, key):
+        return self._data[key]
+
+    ext = ControlsExt.__new__(ControlsExt)
+    ext.lane_turn_desire_enabled = True
+    ext.turn_confirm = TurnConfirmController()
+    ext._prev_turn_confirm_phase = TurnConfirmPhase.IDLE
+
+    mv = SimpleNamespace(
+      laneLineProbs=[0.0, 0.05, 0.05, 0.0],
+      position=SimpleNamespace(yStd=[0.12] * 33),
+      action=SimpleNamespace(desiredCurvature=0.0),
+    )
+    pose_left = SimpleNamespace(angular_velocity=SimpleNamespace(yaw=-0.35))
+
+    def cs(lb=False, rb=False, v=2.5):
+      return SimpleNamespace(
+        vEgo=v, leftBlinker=lb, rightBlinker=rb,
+        leftBlindspot=False, rightBlindspot=False,
+        steeringPressed=False, steeringTorque=0.0,
+      )
+
+    # Model dead -> fail-closed
+    cmd_dead = ext.update_turn_confirm(FakeSM(False, True, cs(lb=True), mv), 0.01, True, 0.0, pose_left)
+    self.assertEqual(cmd_dead.phase, TurnConfirmPhase.ABORTED)
+
+    # Reset then perform 2x left blinker confirm -> STEP_ON LEFT integrates negative IMU yaw
+    ext.turn_confirm.reset()
+    for _ in range(10):
+      ext.update_turn_confirm(FakeSM(True, True, cs(lb=True), mv), 0.01, True, 0.0, pose_left)
+    for _ in range(10):
+      ext.update_turn_confirm(FakeSM(True, True, cs(lb=False), mv), 0.01, True, 0.0, pose_left)
+    cmd_live = ext.update_turn_confirm(FakeSM(True, True, cs(lb=True), mv), 0.01, True, 0.0, pose_left)
+    self.assertEqual(cmd_live.phase, TurnConfirmPhase.STEP_ON)
+    self.assertEqual(cmd_live.side, TurnSide.LEFT)
+    self.assertLess(cmd_live.desired_curvature, 0.0)
+    self.assertGreater(cmd_live.total_yaw_deg, 0.15)
+
+
+if __name__ == "__main__":
+  unittest.main()

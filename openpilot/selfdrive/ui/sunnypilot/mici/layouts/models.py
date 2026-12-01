@@ -99,9 +99,9 @@ class ModelsLayoutMici(NavScroller):
                                            description=tr("Adds a gentle nudge toward lane center on top of the model's own steering, stronger when " +
                                                           "lane lines are clear. Yields around obstacles. Not available with the Default model."))
 
-    self.lane_turn_toggle = BigParamControl(tr("right turn assist"), "LaneTurnDesire",
-                                            description=tr("Allows the driving model to steer low-speed right turns when the right blinker is active " +
-                                                           "and blindspot is clear. Left turns remain manual."))
+    self.lane_turn_toggle = BigParamControl(tr("turn assist (2x blink)"), "LaneTurnDesire",
+                                            description=tr("1st blinker arms lane-keep below 20 km/h; 2nd same-side blinker within 1.5s confirms " +
+                                                           "a bounded 90 deg left/right lateral turn while driver controls pedals."))
 
     self.main_items = [self.current_model_info, self.select_model_btn, self.cancel_download_btn, self.refresh_btn, self.clear_cache_btn,
                        self.blendful_toggle, self.lane_turn_toggle]
