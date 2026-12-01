@@ -4,6 +4,7 @@ Copyright (c) 2021-, Haibin Wen, sunnypilot, and a number of other contributors.
 This file is part of sunnypilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 """
+import math
 import time
 
 import openpilot.cereal.messaging as messaging
@@ -18,6 +19,12 @@ from openpilot.sunnypilot.modeld_v2.modeld_base import ModelStateBase
 from openpilot.sunnypilot.selfdrive.controls.lib.blinker_pause_lateral import BlinkerPauseLateral
 from openpilot.sunnypilot.selfdrive.controls.lib.lane_turn_desire import get_lane_turn_speed_limit_ms, is_right_turn_authorized
 from openpilot.sunnypilot.selfdrive.controls.lib.latcontrol_torque_v0 import LatControlTorque as LatControlTorqueV0
+from openpilot.sunnypilot.selfdrive.controls.lib.step_right_turn import (
+  StepRightTurnController,
+  StepTurnCommand,
+  StepTurnObservation,
+  StepTurnPhase,
+)
 
 
 class ControlsExt(ModelStateBase):
@@ -29,6 +36,8 @@ class ControlsExt(ModelStateBase):
     self.blinker_pause_lateral = BlinkerPauseLateral()
     self.lane_turn_desire_enabled = self.params.get_bool("LaneTurnDesire")
     self.lane_turn_speed_limit_ms = get_lane_turn_speed_limit_ms(self.params)
+    self.step_right_turn = StepRightTurnController()
+    self._prev_step_turn_phase = StepTurnPhase.IDLE
 
     cloudlog.info("controlsd_ext is waiting for CarParamsSP")
     self.CP_SP = messaging.log_from_bytes(params.get("CarParamsSP", block=True), custom.CarParamsSP)
@@ -73,6 +82,50 @@ class ControlsExt(ModelStateBase):
       CS.rightBlindspot,
       CS.vEgo,
     )
+
+  def update_step_right_turn(self, sm: messaging.SubMaster, dt: float, lat_ready: bool,
+                             current_curvature: float, calibrated_pose) -> StepTurnCommand:
+    CS = sm['carState']
+    model_v2 = sm['modelV2']
+    model_valid = bool(sm.alive['modelV2'] and sm.valid['modelV2'])
+
+    # Prefer calibrated 100 Hz IMU yaw rate (+ = right turn); fallback to kinematic v * curvature
+    yaw_rate_rad_s = float(CS.vEgo * current_curvature)
+    if calibrated_pose is not None:
+      imu_yaw = float(calibrated_pose.angular_velocity.yaw)
+      if math.isfinite(imu_yaw):
+        yaw_rate_rad_s = imu_yaw
+
+    probs = model_v2.laneLineProbs
+    lane_prob_max = max(float(probs[1]), float(probs[2])) if len(probs) >= 3 else 0.0
+    ystd = model_v2.position.yStd
+    pos_ystd10 = float(ystd[10]) if len(ystd) > 10 else math.inf
+
+    obs = StepTurnObservation(
+      dt=dt,
+      enabled=bool(self.lane_turn_desire_enabled),
+      lat_ready=bool(lat_ready),
+      v_ego=float(CS.vEgo),
+      yaw_rate_rad_s=yaw_rate_rad_s,
+      current_curvature=float(current_curvature),
+      left_blinker=bool(CS.leftBlinker),
+      right_blinker=bool(CS.rightBlinker),
+      right_blindspot=bool(CS.rightBlindspot),
+      steering_pressed=bool(CS.steeringPressed),
+      steering_torque=float(CS.steeringTorque),
+      model_curvature=float(model_v2.action.desiredCurvature),
+      model_valid=model_valid,
+      lane_prob_max=lane_prob_max,
+      pos_ystd10=pos_ystd10,
+    )
+    cmd = self.step_right_turn.step(obs)
+    if cmd.phase != self._prev_step_turn_phase:
+      cloudlog.info(
+        f"step_right_turn: {self._prev_step_turn_phase.name} -> {cmd.phase.name} "
+        f"({cmd.reason}) yaw={cmd.total_yaw_deg:.1f}deg step={cmd.step_index} v={CS.vEgo * 3.6:.1f}kph"
+      )
+      self._prev_step_turn_phase = cmd.phase
+    return cmd
 
   def get_lat_active(self, sm: messaging.SubMaster, ignore_blinker: bool = False) -> bool:
     if not ignore_blinker and self.blinker_pause_lateral.update(sm['carState']):

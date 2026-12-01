@@ -52,11 +52,10 @@ class LaneTurnController:
     self.param_read_counter += 1
 
   def update_lane_turn(self, blindspot_left: bool, blindspot_right: bool, left_blinker: bool, right_blinker: bool, v_ego: float) -> None:
-    # custom-c4: right turns only; left turns stay manual (left blinker pauses latActive in controlsd)
-    if is_right_turn_authorized(True, self.lane_turn_value, left_blinker, right_blinker, blindspot_right, v_ego):
-      self.turn_direction = TurnDirection.turnRight
-    else:
-      self.turn_direction = TurnDirection.none
+    # custom-c4: StepRightTurnController in controlsd owns the LaneTurnDesire toggle.
+    # Keep modeld / modeld_v2 in uncontaminated Desire.none so the 6.6 s state_desire_q
+    # buffer does not pollute STEP_OFF vision road-lock search.
+    self.turn_direction = TurnDirection.none
 
   def get_turn_direction(self):
     if not self.enabled:

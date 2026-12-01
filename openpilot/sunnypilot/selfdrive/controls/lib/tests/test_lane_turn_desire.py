@@ -19,7 +19,7 @@ TurnDirection = custom.ModelDataV2SP.TurnDirection
 class TestLaneTurnDesire(OpenpilotTestCase):
   @parameterized.expand([
     (True, False, 5, False, False, TurnDirection.none),  # custom-c4: left turns stay permanently manual
-    (False, True, 6, False, False, TurnDirection.turnRight),
+    (False, True, 6, False, False, TurnDirection.none),  # custom-c4: StepRightTurnController owns right turns; model stays Desire.none
     (True, False, 9, False, False, TurnDirection.none),
     (True, False, 7, True, False, TurnDirection.none),
     (False, True, 6, False, True, TurnDirection.none),
@@ -44,26 +44,26 @@ class TestLaneTurnDesire(OpenpilotTestCase):
     controller.update_lane_turn(False, False, False, True, 7)
     assert controller.get_turn_direction() == TurnDirection.none
 
-  def test_lane_turn_right_only_and_overrides_lane_change(self):
+  def test_lane_turn_keeps_model_desire_uncontaminated(self):
     dh = DesireHelper()
     controller = LaneTurnController(dh)
     controller.enabled = True
     controller.lane_turn_value = LANE_CHANGE_SPEED_MIN
     controller.turn_direction = TurnDirection.none
-    # left blinker never emits turnLeft (custom-c4 right-only safety invariant)
+    # left blinker never emits turnLeft
     controller.update_lane_turn(False, False, True, False, 5)
     assert controller.get_turn_direction() == TurnDirection.none
-    # right turn desire
+    # right blinker also keeps model in Desire.none so StepRightTurnController gets clean STEP_OFF road search
     controller.update_lane_turn(False, False, False, True, 6)
-    assert controller.get_turn_direction() == TurnDirection.turnRight
+    assert controller.get_turn_direction() == TurnDirection.none
     # no turn
     controller.update_lane_turn(False, False, False, False, 7)
     assert controller.get_turn_direction() == TurnDirection.none
 
   @parameterized.expand([
-    (8.93, TurnDirection.turnRight),  # just below threshold
-    (8.96, TurnDirection.none),  # above threshold
-    (8.95, TurnDirection.none),  # just above threshold
+    (8.93, TurnDirection.none),
+    (8.96, TurnDirection.none),
+    (8.95, TurnDirection.none),
   ])
   def test_lane_turn_desire_speed_boundary(self, v_ego, expected):
     dh = DesireHelper()
@@ -124,11 +124,11 @@ def set_lane_turn_params():
 
 class TestDesireHelperIntegration(OpenpilotTestCase):
   @parameterized.expand([
-    # Right turn desire overrides lane change desire; left turn stays manual (none)
+    # Low-speed turns stay Desire.none in DesireHelper (StepRightTurnController handles right turns in controlsd)
     (DummyCarState(vEgo=5, leftBlinker=True, rightBlinker=False, leftBlindspot=False, rightBlindspot=False), True, 1.0,
      log.Desire.none),
     (DummyCarState(vEgo=7, leftBlinker=False, rightBlinker=True, leftBlindspot=False, rightBlindspot=False), True, 1.0,
-     log.Desire.turnRight),
+     log.Desire.none),
     # Lane change desire only (no turn desires)
     (DummyCarState(vEgo=9, leftBlinker=True, rightBlinker=False, leftBlindspot=False, rightBlindspot=False,
                    steeringPressed=True, steeringTorque=1), True, 1.0, log.Desire.laneChangeLeft),
