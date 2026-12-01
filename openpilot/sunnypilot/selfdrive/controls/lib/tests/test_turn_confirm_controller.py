@@ -117,7 +117,8 @@ class TestTurnConfirmController(unittest.TestCase):
 
     self.assertEqual(cmd.phase, TurnConfirmPhase.LOCKED)
     self.assertEqual(cmd.reason, "yaw_cap_95deg")
-    self.assertIn(TurnConfirmPhase.STEP_OFF, phases_seen)
+    # Smooth continuous bounded turn: ZERO mid-turn STEP_OFF whips
+    self.assertEqual(phases_seen, [TurnConfirmPhase.STEP_ON, TurnConfirmPhase.LOCKED])
     self.assertGreaterEqual(math.degrees(psi), 94.5)
     self.assertLessEqual(math.degrees(psi), 97.0)
     self.assertGreater(x, 10.0)
@@ -152,10 +153,10 @@ class TestTurnConfirmController(unittest.TestCase):
 
     self.assertEqual(cmd.phase, TurnConfirmPhase.LOCKED)
     self.assertEqual(cmd.reason, "yaw_cap_95deg")
-    self.assertIn(TurnConfirmPhase.STEP_OFF, phases_seen)
+    self.assertEqual(phases_seen, [TurnConfirmPhase.STEP_ON, TurnConfirmPhase.LOCKED])
     # Left turn uses negative curvature (~-0.075) and negative yaw (~-95 deg)
     self.assertLess(min_curv, -0.060)
-    self.assertGreater(min_curv, -0.085)
+    self.assertGreater(min_curv, -0.080)
     self.assertLessEqual(math.degrees(psi), -94.5)
     self.assertGreaterEqual(math.degrees(psi), -97.0)
     # Wider left-turn intersection arc (x > 13m, y < -15m)
@@ -204,25 +205,36 @@ class TestTurnConfirmController(unittest.TestCase):
     self.assertFalse(cmd.hold_blinker_lat)
 
   def test_symmetric_opposite_torque_abort_vision_evasion_bsm_and_hazards(self):
-    # RIGHT turn: +0.95 Nm EPAS noise ignored, +1.20 Nm left touch (80ms) aborts
+    # RIGHT turn: +1.25 Nm transient EPAS spin inertia ignored; +1.55 Nm sustained (150ms) aborts
     ctrl = TurnConfirmController()
     double_blink_confirm(ctrl, TurnSide.RIGHT)
     for _ in range(15):
-      cmd = ctrl.step(make_obs(right_blinker=True, steering_torque=+0.95))
+      cmd = ctrl.step(make_obs(right_blinker=True, steering_torque=+1.25))
       self.assertEqual(cmd.phase, TurnConfirmPhase.STEP_ON)
+    # Short 80ms +1.70 Nm EPAS inertial bounce ignored; sustained 150ms +1.55 Nm aborts
     for _ in range(8):
-      cmd = ctrl.step(make_obs(right_blinker=True, steering_torque=+1.20))
+      cmd = ctrl.step(make_obs(right_blinker=True, steering_torque=+1.70))
+      self.assertEqual(cmd.phase, TurnConfirmPhase.STEP_ON)
+    ctrl.step(make_obs(right_blinker=True, steering_torque=0.0))
+    for _ in range(15):
+      cmd = ctrl.step(make_obs(right_blinker=True, steering_torque=+1.55))
     self.assertEqual(cmd.phase, TurnConfirmPhase.ABORTED)
     self.assertEqual(cmd.reason, "opposite_touch_abort")
 
-    # LEFT turn: -0.95 Nm EPAS noise ignored, -1.20 Nm right touch (80ms) aborts
+    # LEFT turn: -1.25 Nm EPAS noise ignored, -1.55 Nm sustained (150ms) or -2.65 Nm instant aborts
     ctrl.reset()
     double_blink_confirm(ctrl, TurnSide.LEFT)
     for _ in range(15):
-      cmd = ctrl.step(make_obs(left_blinker=True, steering_torque=-0.95))
+      cmd = ctrl.step(make_obs(left_blinker=True, steering_torque=-1.25))
       self.assertEqual(cmd.phase, TurnConfirmPhase.STEP_ON)
-    for _ in range(8):
-      cmd = ctrl.step(make_obs(left_blinker=True, steering_torque=-1.20))
+    for _ in range(15):
+      cmd = ctrl.step(make_obs(left_blinker=True, steering_torque=-1.55))
+    self.assertEqual(cmd.phase, TurnConfirmPhase.ABORTED)
+    self.assertEqual(cmd.reason, "opposite_touch_abort")
+
+    ctrl.reset()
+    double_blink_confirm(ctrl, TurnSide.LEFT)
+    cmd = ctrl.step(make_obs(left_blinker=True, steering_torque=-2.65))
     self.assertEqual(cmd.phase, TurnConfirmPhase.ABORTED)
     self.assertEqual(cmd.reason, "opposite_touch_abort")
 
@@ -234,18 +246,41 @@ class TestTurnConfirmController(unittest.TestCase):
     self.assertEqual(cmd.phase, TurnConfirmPhase.ABORTED)
     self.assertEqual(cmd.reason, "vision_obstacle_evasion")
 
-    # Left BSM aborts LEFT turn; hazards abort active turn
+    # Left BSM aborts LEFT turn
     ctrl.reset()
     double_blink_confirm(ctrl, TurnSide.LEFT)
     cmd = ctrl.step(make_obs(left_blinker=True, left_blindspot=True))
     self.assertEqual(cmd.phase, TurnConfirmPhase.ABORTED)
     self.assertEqual(cmd.reason, "blindspot")
 
+    # 100ms 0x311 L<->R swap overlap does NOT falsely abort; real >=250ms hazards DOES abort
+    ctrl.reset()
+    for _ in range(20):
+      ctrl.step(make_obs(right_blinker=True))
+    for _ in range(10):  # 100ms overlap frame
+      cmd = ctrl.step(make_obs(left_blinker=True, right_blinker=True))
+      self.assertEqual(cmd.phase, TurnConfirmPhase.INTENT_ARMED)
+    cmd = ctrl.step(make_obs(left_blinker=True, right_blinker=False))
+    self.assertEqual(cmd.phase, TurnConfirmPhase.INTENT_ARMED)
+    self.assertEqual(cmd.side, TurnSide.LEFT)
+
     ctrl.reset()
     double_blink_confirm(ctrl, TurnSide.RIGHT)
-    cmd = ctrl.step(make_obs(left_blinker=True, right_blinker=True))
+    for _ in range(25):  # 250ms real hazards
+      cmd = ctrl.step(make_obs(left_blinker=True, right_blinker=True))
     self.assertEqual(cmd.phase, TurnConfirmPhase.ABORTED)
     self.assertEqual(cmd.reason, "hazards")
+
+  def test_model_curvature_spike_capped_at_kappa_turn_and_smooth_exit_taper(self):
+    # Reproduces 00000252 Turn #3/#8: noisy modelV2 spike (+0.12) must NEVER exceed kappa_right (+0.095)
+    ctrl = TurnConfirmController()
+    double_blink_confirm(ctrl, TurnSide.RIGHT, v_ego=3.0)
+    max_cmd = 0.0
+    for _ in range(120):
+      cmd = ctrl.step(make_obs(v_ego=3.0, right_blinker=True, model_curvature=+0.125, yaw_rate_rad_s=0.1))
+      max_cmd = max(max_cmd, cmd.desired_curvature)
+    self.assertLessEqual(max_cmd, ctrl.cfg.kappa_right + 1e-6)
+    self.assertAlmostEqual(max_cmd, ctrl.cfg.kappa_right, places=3)
 
   def test_early_road_lock_painted_left_and_unpainted_right(self):
     # Painted exit lock on LEFT turn
@@ -268,7 +303,7 @@ class TestTurnConfirmController(unittest.TestCase):
     self.assertLess(cmd.total_yaw_deg, 80.0)
 
     # Unpainted exit lock on RIGHT turn
-    ctrl2 = TurnConfirmController(TurnConfirmConfig(step_yaw_deg=35.0))
+    ctrl2 = TurnConfirmController()
     cmd2 = double_blink_confirm(ctrl2, TurnSide.RIGHT, v_ego=2.5)
     curv = 0.0
     for _ in range(1500):

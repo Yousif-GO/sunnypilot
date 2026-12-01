@@ -9,9 +9,10 @@ Human-in-the-loop lateral-only turn confirmation protocol hardware-verified on
        (0x311 UI_warning momentary high-beam flash bits: b6 & 0x0C == 0x04,
        b2 & 0x08 == 0, valid checksum) after >= 0.15 s armed -> TURN_CONFIRMED.
      - Fallback: quick OFF -> ON same-side blinker re-flick within <= 1.5 s.
-  3. Driver owns throttle/brake at all times; controller executes bounded
-     ON -> OFF -> ON lateral search steps hard-capped at +/-95 deg calibrated
-     IMU yaw with vision road-lock early exit and standstill wheel-hold support.
+  3. Driver owns throttle/brake at all times; controller executes a smooth
+     continuous bounded turn hard-capped at +/-95 deg calibrated IMU yaw
+     (cosine S-curve ramp-in, capped at +/-kappa_turn, 70->95 deg exit taper)
+     with continuous vision road-lock early exit and standstill wheel-hold support.
 
 Pure Python state machine with zero cereal/Params/filesystem dependencies.
 """
@@ -47,19 +48,17 @@ class TurnConfirmConfig:
   # Right turns hug inside curb (~205 deg); left turns cross wider intersection (~162 deg)
   kappa_right: float = 0.095         # 1/m (~205 deg right wheel)
   kappa_left: float = 0.075          # 1/m (~162 deg left wheel, magnitude)
-  max_off_kappa: float = 0.035       # 1/m (~75 deg) upper curvature clamp during STEP_OFF search
-  step_yaw_deg: float = 25.0         # yaw rotation per STEP_ON pulse
-  off_dist_right_m: float = 1.2      # forward search roll per STEP_OFF on right turns
-  off_dist_left_m: float = 1.4       # forward search roll per STEP_OFF on left turns
+  max_off_kappa: float = 0.035       # 1/m (~75 deg) upper curvature clamp during exit blend
   max_total_yaw_deg: float = 95.0    # HARD CAP on cumulative yaw from initialization
-  near_cap_yaw_deg: float = 92.0     # do not start another STEP_OFF/STEP_ON cycle above this
-  taper_band_deg: float = 15.0       # smooth linear taper over final 15 deg (80 -> 95 deg)
-  taper_min_scale: float = 0.20      # floor during final degrees so car cleanly reaches cap
+  taper_band_deg: float = 25.0       # smooth linear taper into modelV2 over final 25 deg (70 -> 95 deg)
+  taper_min_scale: float = 0.10      # 10% floor (~20 deg) so turn smoothly reaches 95 deg cap without stalling
+  max_curv_slew_rate: float = 0.12   # 1/m/s (~250 deg/s) smooth post-ramp curvature slew cap
 
   # Confirmation timing (0x311 UI_warning stalk pull-back OR fallback OFF -> ON -> OFF -> ON)
   min_first_blink_s: float = 0.05    # reject single-frame CAN glitches before arming gap
   min_stalk_confirm_arm_s: float = 0.15  # reject accidental stalk pull during initial blinker flick
   reflick_window_s: float = 1.50     # max OFF-gap between 1st and 2nd blinker to confirm (fallback)
+  hazards_debounce_s: float = 0.25   # reject 100ms 0x311 L<->R stalk-swap overlap; abort real hazards
 
   # Speed & geometry gates
   v_init_max_ms: float = 5.56        # 20.0 km/h max speed to arm/confirm a turn
@@ -67,15 +66,16 @@ class TurnConfirmConfig:
   v_hold_min_ms: float = 0.5         # 1.8 km/h standstill hold threshold
   max_arm_curvature: float = 0.020   # ~43 deg wheel; refuse arming if already mid-turn
   high_speed_turn_curvature: float = 0.012  # ~26 deg wheel; latch MANUAL_PAUSED on high-speed curves/slip lanes
-  ramp_s: float = 0.65               # smooth linear ramp duration across STEP_ON <-> STEP_OFF
+  ramp_s: float = 0.85               # smooth cosine S-curve ramp-in duration (zero start/stop jerk)
 
-  # Opposite-direction light-touch abort (calibrated above +0.91 Nm Tesla EPAS spin noise)
-  opp_abort_torque_nm: float = 1.15
-  opp_abort_instant_nm: float = 1.80
-  opp_abort_pressed_nm: float = 0.50
-  opp_abort_debounce_s: float = 0.08
+  # Opposite-direction light-touch abort (calibrated above 00000252 hands-free EPAS spin inertia)
+  opp_abort_torque_nm: float = 1.45
+  opp_abort_instant_nm: float = 2.60
+  opp_abort_pressed_nm: float = 0.80
+  opp_abort_debounce_s: float = 0.15
+  opp_abort_pressed_debounce_s: float = 0.10
 
-  # Vision road-lock detector (active during STEP_OFF)
+  # Continuous vision road-lock detector (active throughout confirmed turn; no sawtooth STEP_OFF needed)
   painted_lock_min_yaw_deg: float = 50.0
   painted_lock_lane_prob: float = 0.35
   painted_lock_max_curv: float = 0.025
@@ -172,6 +172,8 @@ class TurnConfirmController:
     self._ramp_start_curv = 0.0
     self._last_cmd_curv = 0.0
     self._opp_abort_s = 0.0
+    self._opp_pressed_s = 0.0
+    self._hazards_s = 0.0
     self._evasion_s = 0.0
     self._painted_lock_s = 0.0
     self._unpainted_lock_s = 0.0
@@ -203,6 +205,8 @@ class TurnConfirmController:
              phase: TurnConfirmPhase = TurnConfirmPhase.ABORTED) -> TurnConfirmCommand:
     self.phase = phase
     self._opp_abort_s = 0.0
+    self._opp_pressed_s = 0.0
+    self._hazards_s = 0.0
     self._evasion_s = 0.0
     return self._cmd(obs, override_active=False, hold_blinker_lat=False,
                      desired_curvature=self._safe_model_curv(obs), reason=reason)
@@ -231,9 +235,6 @@ class TurnConfirmController:
   def _kappa_on_mag(self) -> float:
     return self.cfg.kappa_right if self.side == TurnSide.RIGHT else self.cfg.kappa_left
 
-  def _off_dist_target(self) -> float:
-    return self.cfg.off_dist_right_m if self.side == TurnSide.RIGHT else self.cfg.off_dist_left_m
-
   def _check_opposite_abort(self, obs: TurnConfirmObservation) -> bool:
     cfg = self.cfg
     # Positive opp_torque always means driver pulling OPPOSITE to the turn direction:
@@ -243,6 +244,10 @@ class TurnConfirmController:
     if opp_torque >= cfg.opp_abort_instant_nm:
       return True
     if obs.steering_pressed and opp_torque >= cfg.opp_abort_pressed_nm:
+      self._opp_pressed_s += obs.dt
+    else:
+      self._opp_pressed_s = 0.0
+    if self._opp_pressed_s + 1e-9 >= cfg.opp_abort_pressed_debounce_s:
       return True
     if opp_torque >= cfg.opp_abort_torque_nm:
       self._opp_abort_s += obs.dt
@@ -255,15 +260,15 @@ class TurnConfirmController:
     prevents fighting the driver if they choose to steer the turn manually without confirming."""
     cfg = self.cfg
     mag = abs(obs.steering_torque)
-    if mag >= cfg.opp_abort_instant_nm:
+    if mag >= 1.80:
       return True
     if obs.steering_pressed and mag >= 0.80:
       return True
-    if mag >= cfg.opp_abort_torque_nm:
+    if mag >= 1.15:
       self._opp_abort_s += obs.dt
     else:
       self._opp_abort_s = 0.0
-    return self._opp_abort_s + 1e-9 >= cfg.opp_abort_debounce_s
+    return self._opp_abort_s + 1e-9 >= 0.08
 
   def _arm(self, side: TurnSide) -> None:
     self.phase = TurnConfirmPhase.INTENT_ARMED
@@ -281,6 +286,7 @@ class TurnConfirmController:
     self.wall_time_s = 0.0
     self._evasion_s = 0.0
     self._opp_abort_s = 0.0
+    self._opp_pressed_s = 0.0
     self._painted_lock_s = 0.0
     self._unpainted_lock_s = 0.0
     self._ramp_elapsed_s = 0.0
@@ -297,15 +303,6 @@ class TurnConfirmController:
     self.phase = TurnConfirmPhase.STEP_ON
     self.step_index += 1
     self.step_yaw_deg = 0.0
-    self._ramp_elapsed_s = 0.0
-    self._ramp_start_curv = start_curv
-    self._last_cmd_curv = start_curv
-
-  def _start_step_off(self, start_curv: float) -> None:
-    self.phase = TurnConfirmPhase.STEP_OFF
-    self.off_dist_m = 0.0
-    self._painted_lock_s = 0.0
-    self._unpainted_lock_s = 0.0
     self._ramp_elapsed_s = 0.0
     self._ramp_start_curv = start_curv
     self._last_cmd_curv = start_curv
@@ -335,18 +332,31 @@ class TurnConfirmController:
   def _step_on_cmd(self, obs: TurnConfirmObservation, model_curv: float) -> TurnConfirmCommand:
     cfg = self.cfg
     s = float(self.side.value)
+    kappa_max = self._kappa_on_mag()
     remaining_deg = cfg.max_total_yaw_deg - self.total_yaw_deg
     taper = _clamp(remaining_deg / max(cfg.taper_band_deg, 1e-3), cfg.taper_min_scale, 1.0)
-    # Signed target along turn direction: never command less turn than uncontaminated modelV2 in turn direction
-    signed_target_mag = max(s * model_curv, self._kappa_on_mag() * taper)
-    target_curv = s * signed_target_mag
+    # Cap active turn strictly at kappa_max (never chase noisy modelV2 spikes above kappa_max),
+    # and smoothly blend into exit-road modelV2 curvature over the final taper_band_deg (70 -> 95 deg).
+    clamped_model_signed = _clamp(s * model_curv, -cfg.max_off_kappa, kappa_max)
+    target_mag = max(taper * kappa_max, taper * kappa_max + (1.0 - taper) * clamped_model_signed)
+    target_mag = min(target_mag, kappa_max)
+    target_curv = s * target_mag
+
     self._ramp_elapsed_s += obs.dt
-    alpha = _clamp(self._ramp_elapsed_s / max(cfg.ramp_s, 1e-3), 0.0, 1.0)
-    cmd_curv = self._ramp_start_curv + alpha * (target_curv - self._ramp_start_curv)
+    if self._ramp_elapsed_s < cfg.ramp_s:
+      alpha = _clamp(self._ramp_elapsed_s / max(cfg.ramp_s, 1e-3), 0.0, 1.0)
+      # Smooth cosine ease-in-out S-curve (zero initial/terminal jerk on Tesla EPAS)
+      smooth_alpha = 0.5 * (1.0 - math.cos(math.pi * alpha))
+      cmd_curv = self._ramp_start_curv + smooth_alpha * (target_curv - self._ramp_start_curv)
+    else:
+      # Post-ramp slew limit so 70 -> 95 deg exit taper unwinds smoothly without torque spikes
+      max_delta = max(cfg.max_curv_slew_rate, 1e-3) * obs.dt
+      cmd_curv = self._last_cmd_curv + _clamp(target_curv - self._last_cmd_curv, -max_delta, max_delta)
+
     self._last_cmd_curv = cmd_curv
     side_tag = "r" if self.side == TurnSide.RIGHT else "l"
     return self._cmd(obs, override_active=True, hold_blinker_lat=True,
-                     desired_curvature=cmd_curv, reason=f"step_on_{side_tag}_{self.step_index}")
+                     desired_curvature=cmd_curv, reason=f"turn_{side_tag}")
 
   def step(self, obs: TurnConfirmObservation) -> TurnConfirmCommand:
     stalk_now = bool(obs.stalk_confirm)
@@ -371,9 +381,18 @@ class TurnConfirmController:
     if not self._inputs_valid(obs):
       return self._abort(obs, "invalid_input")
 
-    # 3. Hazards (both blinkers ON simultaneously) -> fail-passive abort
+    # 3. Hazards (both blinkers ON simultaneously) -> debounce 0.25s to ignore 100ms 0x311 L<->R swap overlap
     if hazards:
-      return self._abort(obs, "hazards")
+      self._hazards_s += obs.dt
+      if self._hazards_s + 1e-9 >= cfg.hazards_debounce_s:
+        return self._abort(obs, "hazards")
+      if self.phase in (TurnConfirmPhase.TURN_HOLD_STOP, TurnConfirmPhase.STEP_ON, TurnConfirmPhase.STEP_OFF):
+        return self._cmd(obs, override_active=True, hold_blinker_lat=True,
+                         desired_curvature=self._last_cmd_curv, reason="hazards_debounce_hold")
+      hold_lat = self.phase in (TurnConfirmPhase.INTENT_ARMED, TurnConfirmPhase.LOCKED)
+      return self._cmd(obs, override_active=False, hold_blinker_lat=hold_lat,
+                       desired_curvature=model_curv, reason="hazards_debounce")
+    self._hazards_s = 0.0
 
     # 4. Handle blinker OFF transitions explicitly so REFLICK_GAP works seamlessly
     if active_side == TurnSide.NONE:
@@ -542,18 +561,7 @@ class TurnConfirmController:
     if self.total_yaw_deg >= cfg.max_total_yaw_deg:
       return self._lock(obs, "yaw_cap_95deg")
 
-    # 11. STEP_ON: bounded turn pulse (25 deg of yaw per step, tapered over final 15 deg)
-    if self.phase == TurnConfirmPhase.STEP_ON:
-      self.step_yaw_deg = max(0.0, self.step_yaw_deg + dyaw_deg)
-      if self.step_yaw_deg >= cfg.step_yaw_deg and self.total_yaw_deg < cfg.near_cap_yaw_deg:
-        self._start_step_off(self._last_cmd_curv)
-      else:
-        return self._step_on_cmd(obs, model_curv)
-
-    # 12. STEP_OFF: vision road-search & curb-clearing roll
-    self.off_dist_m += ds
-
-    # Continuous road-lock detection during STEP_OFF (painted or unpainted exit road)
+    # Continuous vision road-lock detection (active throughout turn — no sawtooth STEP_OFF needed)
     if (self.total_yaw_deg >= cfg.painted_lock_min_yaw_deg and
         obs.lane_prob_max >= cfg.painted_lock_lane_prob and
         abs(model_curv) <= cfg.painted_lock_max_curv):
@@ -572,19 +580,6 @@ class TurnConfirmController:
     else:
       self._unpainted_lock_s = 0.0
 
-    if self.off_dist_m >= self._off_dist_target():
-      if self.total_yaw_deg >= cfg.near_cap_yaw_deg:
-        return self._lock(obs, "yaw_near_cap_after_off")
-      self._start_step_on(self._last_cmd_curv)
-      return self._step_on_cmd(obs, model_curv)
-
-    # Smoothly unwind toward uncontaminated modelV2 clamped gently in the turn direction
-    signed_search = min(s * model_curv, cfg.max_off_kappa)
-    search_curv = s * signed_search
-    self._ramp_elapsed_s += obs.dt
-    alpha = _clamp(self._ramp_elapsed_s / max(cfg.ramp_s, 1e-3), 0.0, 1.0)
-    cmd_curv = self._ramp_start_curv + alpha * (search_curv - self._ramp_start_curv)
-    self._last_cmd_curv = cmd_curv
-    side_tag = "r" if self.side == TurnSide.RIGHT else "l"
-    return self._cmd(obs, override_active=True, hold_blinker_lat=True,
-                     desired_curvature=cmd_curv, reason=f"step_off_{side_tag}_{self.step_index}")
+    # 11. Smooth continuous bounded turn (no mid-turn STEP_OFF whips; tapers 70 -> 95 deg into modelV2)
+    self.step_yaw_deg = self.total_yaw_deg
+    return self._step_on_cmd(obs, model_curv)
