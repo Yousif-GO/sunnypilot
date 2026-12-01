@@ -38,7 +38,13 @@ from openpilot.selfdrive.controls.lib.desire_helper import DesireHelper
 from openpilot.selfdrive.controls.lib.drive_helpers import get_accel_from_plan, smooth_value
 from openpilot.selfdrive.modeld.modeld import ChestnutGpuState
 
-from openpilot.sunnypilot.modeld_v2.fill_model_msg import fill_model_msg, fill_pose_msg, PublishState, get_curvature_from_output
+from openpilot.sunnypilot.modeld_v2.fill_model_msg import (
+  PublishState,
+  blend_action_and_plan_curvature,
+  fill_model_msg,
+  fill_pose_msg,
+  get_curvature_from_output,
+)
 from openpilot.sunnypilot.modeld_v2.parse_model_outputs import Parser
 from openpilot.sunnypilot.modeld_v2.blendful import Blendful
 from openpilot.sunnypilot.modeld_v2.constants import ModelConstants, Plan
@@ -242,7 +248,10 @@ class ModelState(ModelStateBase):
       desired_curvature = get_curvature_from_output(model_output, curvature_plan, v_ego, lat_action_t, self.mlsim)
     else:
       desired_accel = model_output['action'][0, 1]
-      desired_curvature = model_output['action'][0, 0] / (max(2.5, v_ego))**2
+      plan = model_output['plan'][0] if 'plan' in model_output else None
+      desired_curvature = blend_action_and_plan_curvature(
+        model_output['action'][0, 0], plan, self.constants.T_IDXS, v_ego, lat_action_t,
+      )
     if blendful is not None:
       desired_curvature += blendful(desired_curvature)
 

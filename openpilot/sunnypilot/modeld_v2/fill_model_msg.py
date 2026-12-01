@@ -11,6 +11,10 @@ SEND_RAW_PRED = os.getenv('SEND_RAW_PRED')
 ConfidenceClass = log.ModelDataV2.ConfidenceClass
 
 
+LOW_SPEED_PLAN_CURV_FULL_MS = 5.5   # ~20 km/h: 100% plan-head curvature below this speed
+LOW_SPEED_PLAN_CURV_END_MS = 8.3    # ~30 km/h: 100% native action-head curvature above this speed
+
+
 def get_curvature_from_output(output, plan, vego, lat_action_t, mlsim):
   if not mlsim:
     if desired_curv := output.get('desired_curvature'):  # If the model outputs the desired curvature, use that directly
@@ -18,6 +22,42 @@ def get_curvature_from_output(output, plan, vego, lat_action_t, mlsim):
 
   return float(get_curvature_from_plan(plan[:, Plan.T_FROM_CURRENT_EULER][:, 2], plan[:, Plan.ORIENTATION_RATE][:, 2],
                                        ModelConstants.T_IDXS, vego, lat_action_t))
+
+
+def blend_action_and_plan_curvature(action_ay: float, plan: np.ndarray | None,
+                                    t_idxs, v_ego: float, lat_action_t: float) -> float:
+  """Compute desired curvature for direct-action-head models (e.g. Smoked Cheddar).
+
+  At city speeds (<= 20 km/h), dividing lateral acceleration `action_ay` by
+  `max(2.5, v_ego)**2` breaks in two ways in lateral-only mode:
+    1) Braking below the model's expected speed `v_plan` amplifies curvature
+       quadratically by (v_plan / v_ego)^2 (2x-3x inside-curb dives).
+    2) Below 9 km/h (2.5 m/s), the 2.5^2 floor crushes low-speed turn curvature.
+
+  Using the model's own `plan` heading/yaw-rate curvature with `max(v_ego, v_plan, 1.0)`
+  eliminates both pathologies and blends smoothly back to the native action head over 20-30 km/h.
+  """
+  v_ego_f = float(v_ego)
+  action_curv = float(action_ay) / (max(2.5, v_ego_f) ** 2)
+  if plan is None or v_ego_f >= LOW_SPEED_PLAN_CURV_END_MS:
+    return action_curv
+
+  v_plan0 = float(plan[0, Plan.VELOCITY][0])
+  v_eff = max(v_ego_f, v_plan0 if np.isfinite(v_plan0) else 0.0, 1.0)
+  plan_curv = float(get_curvature_from_plan(
+    plan[:, Plan.T_FROM_CURRENT_EULER][:, 2],
+    plan[:, Plan.ORIENTATION_RATE][:, 2],
+    t_idxs,
+    v_eff,
+    lat_action_t,
+  ))
+  if not np.isfinite(plan_curv):
+    return action_curv
+
+  if v_ego_f <= LOW_SPEED_PLAN_CURV_FULL_MS:
+    return plan_curv
+  alpha = (v_ego_f - LOW_SPEED_PLAN_CURV_FULL_MS) / (LOW_SPEED_PLAN_CURV_END_MS - LOW_SPEED_PLAN_CURV_FULL_MS)
+  return (1.0 - alpha) * plan_curv + alpha * action_curv
 
 
 class PublishState:
