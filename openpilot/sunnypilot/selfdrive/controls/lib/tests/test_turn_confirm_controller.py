@@ -3,6 +3,12 @@ from types import SimpleNamespace
 import unittest
 
 from openpilot.sunnypilot.selfdrive.controls.controlsd_ext import ControlsExt
+from openpilot.sunnypilot.selfdrive.controls.lib.osm_turn_planner import (
+  OsmTurnGeometry,
+  OsmTurnPlanner,
+  _OsmTileIndex,
+  _OsmWay,
+)
 from openpilot.sunnypilot.selfdrive.controls.lib.turn_confirm_controller import (
   TurnConfirmConfig,
   TurnConfirmController,
@@ -129,7 +135,8 @@ class TestTurnConfirmController(unittest.TestCase):
     cmd = double_blink_confirm(ctrl, TurnSide.LEFT, v_ego=3.0)
     self.assertEqual(cmd.phase, TurnConfirmPhase.STEP_ON)
     self.assertEqual(cmd.side, TurnSide.LEFT)
-    self.assertLess(cmd.desired_curvature, 0.0)
+    # Fallback unmapped left turn starts with a 3.0m straight lead-in (does not cut into oncoming lane)
+    self.assertEqual(cmd.reason, "lead_in_l")
 
     v = 3.0
     curv = 0.0
@@ -154,14 +161,14 @@ class TestTurnConfirmController(unittest.TestCase):
     self.assertEqual(cmd.phase, TurnConfirmPhase.LOCKED)
     self.assertEqual(cmd.reason, "yaw_cap_95deg")
     self.assertEqual(phases_seen, [TurnConfirmPhase.STEP_ON, TurnConfirmPhase.LOCKED])
-    # Left turn uses negative curvature (~-0.075) and negative yaw (~-95 deg)
-    self.assertLess(min_curv, -0.060)
-    self.assertGreater(min_curv, -0.080)
+    # Left turn uses negative curvature (~-0.085) and negative yaw (~-95 deg)
+    self.assertLess(min_curv, -0.070)
+    self.assertGreater(min_curv, -0.095)
     self.assertLessEqual(math.degrees(psi), -94.5)
     self.assertGreaterEqual(math.degrees(psi), -97.0)
-    # Wider left-turn intersection arc (x > 13m, y < -15m)
+    # Clears stop line (lead-in + arc: x > 13m, y < -12m)
     self.assertGreater(x, 13.0)
-    self.assertLess(y, -15.0)
+    self.assertLess(y, -12.0)
 
   def test_confirm_from_full_stop_holds_straight_then_rolls_into_turn(self):
     ctrl = TurnConfirmController()
@@ -179,10 +186,12 @@ class TestTurnConfirmController(unittest.TestCase):
       self.assertEqual(cmd.phase, TurnConfirmPhase.TURN_HOLD_STOP)
       self.assertAlmostEqual(cmd.desired_curvature, 0.0)
 
-    # Driver releases brake and rolls (v = 1.5 m/s) -> smoothly begins STEP_ON left turn
+    # Driver releases brake and rolls (v = 1.5 m/s) -> enters STEP_ON (3m lead-in then left arc)
     cmd_roll = ctrl.step(make_obs(v_ego=1.5, left_blinker=True))
     self.assertEqual(cmd_roll.phase, TurnConfirmPhase.STEP_ON)
     self.assertEqual(cmd_roll.step_index, 1)
+    for _ in range(250):  # roll > 3.0m lead-in -> arcs left smoothly
+      cmd_roll = ctrl.step(make_obs(v_ego=1.5, left_blinker=True))
     self.assertLess(cmd_roll.desired_curvature, 0.0)
 
   def test_armed_manual_steer_yields_in_either_direction(self):
@@ -418,8 +427,11 @@ class TestTurnConfirmController(unittest.TestCase):
     cmd_live = ext.update_turn_confirm(FakeSM(True, True, cs(lb=True), mv), 0.01, True, 0.0, pose_left)
     self.assertEqual(cmd_live.phase, TurnConfirmPhase.STEP_ON)
     self.assertEqual(cmd_live.side, TurnSide.LEFT)
-    self.assertLess(cmd_live.desired_curvature, 0.0)
     self.assertGreater(cmd_live.total_yaw_deg, 0.15)
+    # After 3m unmapped lead-in, curvature steers left (< 0)
+    for _ in range(130):
+      cmd_live = ext.update_turn_confirm(FakeSM(True, True, cs(lb=True), mv), 0.01, True, 0.0, pose_left)
+    self.assertLess(cmd_live.desired_curvature, 0.0)
 
   def test_tesla_stalk_flash_pull_can_decoder_hardware_frames(self):
     # Real 2023 Model Y Bus-0 0x311 UI_warning payloads captured on Muscat drives:
@@ -453,8 +465,16 @@ class TestTurnConfirmController(unittest.TestCase):
       cmd = ctrl.step(make_obs(v_ego=3.5, right_blinker=rb, left_blinker=lb, stalk_confirm=True))
       self.assertEqual(cmd.phase, TurnConfirmPhase.STEP_ON)
       self.assertEqual(cmd.side, side)
-      self.assertTrue(cmd.override_active)
       self.assertTrue(cmd.hold_blinker_lat)
+      if side == TurnSide.RIGHT:
+        self.assertTrue(cmd.override_active)
+      else:
+        # Unmapped left turn starts with 3m straight lead-in, then activates left curvature override
+        self.assertEqual(cmd.reason, "lead_in_l")
+        for _ in range(100):
+          cmd = ctrl.step(make_obs(v_ego=3.5, right_blinker=rb, left_blinker=lb))
+        self.assertTrue(cmd.override_active)
+        self.assertLess(cmd.desired_curvature, 0.0)
 
   def test_stalk_pull_at_standstill_enters_hold_stop_then_turns_when_rolling(self):
     ctrl = TurnConfirmController()
@@ -505,6 +525,120 @@ class TestTurnConfirmController(unittest.TestCase):
     self.assertGreater(yaw_before, 45.0)
     cmd_extra = ctrl2.step(make_obs(v_ego=3.0, right_blinker=True, yaw_rate_rad_s=0.0, stalk_confirm=True))
     self.assertGreaterEqual(cmd_extra.total_yaw_deg, yaw_before)
+
+  def test_osm_right_turn_waits_for_corner_and_tracks_near_side_right_lane(self):
+    # Reproduces 0000025b--0: junction 16.9m ahead, exit +90.3 deg (two-way right lane at x=15.15m)
+    geom = OsmTurnGeometry(
+      junction_fwd_m=16.9, junction_right_m=0.2, exit_heading_deg=90.3,
+      exit_lane_offset_m=1.75, one_way=False, highway_class="residential", way_id=589419797,
+    )
+    ctrl = TurnConfirmController()
+    for _ in range(20):
+      ctrl.step(make_obs(v_ego=4.0, right_blinker=True, osm_turn=geom))
+    cmd = ctrl.step(make_obs(v_ego=4.0, right_blinker=True, stalk_confirm=True, osm_turn=geom))
+    self.assertEqual(cmd.phase, TurnConfirmPhase.STEP_ON)
+    # Must stay straight on modelV2 during lead-in (zero early curb-cutting at fwd=0m!)
+    self.assertEqual(cmd.reason, "osm_approach_r")
+    self.assertFalse(cmd.override_active)
+
+    v = 3.6
+    curv = x = y = psi = 0.0
+    approached_straight = False
+    for _ in range(2000):
+      curv += (cmd.desired_curvature - curv) * (0.01 / 0.15)
+      psi += v * curv * 0.01
+      x += v * math.cos(psi) * 0.01
+      y += v * math.sin(psi) * 0.01
+      if 4.0 <= x <= 6.0 and abs(y) < 0.2:
+        approached_straight = True
+      cmd = ctrl.step(make_obs(
+        v_ego=v, yaw_rate_rad_s=v * curv, current_curvature=curv,
+        right_blinker=True, model_curvature=0.0, pos_ystd10=0.08, osm_turn=geom,
+      ))
+      if cmd.phase == TurnConfirmPhase.LOCKED:
+        break
+
+    self.assertTrue(approached_straight, "Car must drive straight through lead-in before corner")
+    self.assertEqual(cmd.phase, TurnConfirmPhase.LOCKED)
+    # Must land squarely on the near-side right lane (x_target = 15.15m +/- 0.9m), NOT 4.7m early!
+    self.assertAlmostEqual(x, 15.15, delta=1.0)
+    self.assertAlmostEqual(math.degrees(psi), 90.3, delta=8.0)
+
+  def test_osm_left_turn_clears_stop_line_into_far_side_right_hand_lane(self):
+    # Reproduces 0000025e--5: junction 13.3m ahead, exit -91.0 deg (far-side right lane at x=15.05m!)
+    geom = OsmTurnGeometry(
+      junction_fwd_m=13.3, junction_right_m=0.5, exit_heading_deg=-91.0,
+      exit_lane_offset_m=1.75, one_way=False, highway_class="residential", way_id=261847653,
+    )
+    ctrl = TurnConfirmController()
+    for _ in range(20):
+      ctrl.step(make_obs(v_ego=3.0, left_blinker=True, osm_turn=geom))
+    cmd = ctrl.step(make_obs(v_ego=3.0, left_blinker=True, stalk_confirm=True, osm_turn=geom))
+    self.assertEqual(cmd.phase, TurnConfirmPhase.STEP_ON)
+    self.assertEqual(cmd.reason, "osm_approach_l")
+
+    v = 3.0
+    curv = x = y = psi = 0.0
+    for _ in range(2200):
+      curv += (cmd.desired_curvature - curv) * (0.01 / 0.15)
+      psi += v * curv * 0.01
+      x += v * math.cos(psi) * 0.01
+      y += v * math.sin(psi) * 0.01
+      cmd = ctrl.step(make_obs(
+        v_ego=v, yaw_rate_rad_s=v * curv, current_curvature=curv,
+        left_blinker=True, model_curvature=0.0, pos_ystd10=0.08, osm_turn=geom,
+      ))
+      if cmd.phase == TurnConfirmPhase.LOCKED:
+        break
+
+    self.assertEqual(cmd.phase, TurnConfirmPhase.LOCKED)
+    # CRITICAL: x MUST be >= 13.8m (in the FAR-SIDE legal right lane ~15.05m, NEVER oncoming < 13.3m!)
+    self.assertGreater(x, 13.8)
+    self.assertLess(x, 16.2)
+    self.assertAlmostEqual(math.degrees(psi), -91.0, delta=8.0)
+
+  def test_osm_planner_rejects_wrong_way_oneway_and_finds_legal_exit(self):
+    # Synthetic intersection at (23.58000, 58.19000): ego heads North (0 deg) from 15m South
+    lat_j, lon_j = 23.58000, 58.19000
+    dlat_15m = 15.0 / 111132.0
+    dlon_30m = 30.0 / (111320.0 * math.cos(math.radians(lat_j)))
+    # One-way street entering FROM West -> East (illegal to turn LEFT / West onto it!)
+    way_oneway_east = _OsmWay(
+      way_id=1, highway_class="residential", lanes=1, one_way=True,
+      min_lat=lat_j - 1e-4, min_lon=lon_j - dlon_30m, max_lat=lat_j + 1e-4, max_lon=lon_j + dlon_30m,
+      nodes=((lat_j, lon_j - dlon_30m), (lat_j, lon_j), (lat_j, lon_j + dlon_30m)),
+    )
+    planner = OsmTurnPlanner(async_load=False, preloaded_index=_OsmTileIndex("test", [way_oneway_east]))
+    # Turning RIGHT (East, with one-way flow) -> ALLOWED with 0.0m centerline offset
+    g_right = planner.query_upcoming_turn(lat_j - dlat_15m, lon_j, 0.0, +1)
+    self.assertIsNotNone(g_right)
+    self.assertAlmostEqual(g_right.junction_fwd_m, 15.0, delta=0.5)
+    self.assertAlmostEqual(g_right.exit_heading_deg, 90.0, delta=2.0)
+    self.assertAlmostEqual(g_right.exit_lane_offset_m, 0.0)
+    # Turning LEFT (West, AGAINST one-way flow) -> REJECTED (None)
+    g_left = planner.query_upcoming_turn(lat_j - dlat_15m, lon_j, 0.0, -1)
+    self.assertIsNone(g_left)
+
+  def test_vision_curb_guard_and_same_direction_firm_override(self):
+    # 1. High-confidence close inner right curb (y5 = 1.7m, std = 0.8m) caps curvature to ~0.04 1/m
+    ctrl = TurnConfirmController()
+    double_blink_confirm(ctrl, TurnSide.RIGHT, v_ego=2.8)
+    for _ in range(100):
+      cmd = ctrl.step(make_obs(
+        v_ego=2.8, right_blinker=True,
+        right_road_edge_y5=1.70, right_road_edge_std=0.80,
+      ))
+    self.assertLessEqual(cmd.desired_curvature, 0.045)
+
+    # 2. Same-direction firm driver pull (reproduces 0000025e--5: +1.8 Nm LEFT pull during LEFT turn)
+    ctrl2 = TurnConfirmController()
+    double_blink_confirm(ctrl2, TurnSide.LEFT, v_ego=2.8)
+    for _ in range(15):
+      cmd2 = ctrl2.step(make_obs(
+        v_ego=2.8, left_blinker=True, steering_pressed=True, steering_torque=+1.80,
+      ))
+    self.assertEqual(cmd2.phase, TurnConfirmPhase.ABORTED)
+    self.assertEqual(cmd2.reason, "same_dir_override")
 
 
 if __name__ == "__main__":
