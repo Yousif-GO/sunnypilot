@@ -190,8 +190,8 @@ class TestTurnConfirmController(unittest.TestCase):
     ctrl = TurnConfirmController()
     for _ in range(10):
       ctrl.step(make_obs(right_blinker=True))
-    for _ in range(8):
-      cmd = ctrl.step(make_obs(right_blinker=True, steering_torque=-1.25))
+    for _ in range(15):
+      cmd = ctrl.step(make_obs(right_blinker=True, steering_torque=-1.55))
     self.assertEqual(cmd.phase, TurnConfirmPhase.MANUAL_PAUSED)
     self.assertFalse(cmd.hold_blinker_lat)
 
@@ -199,10 +199,23 @@ class TestTurnConfirmController(unittest.TestCase):
     ctrl.reset()
     for _ in range(10):
       ctrl.step(make_obs(left_blinker=True))
-    for _ in range(8):
-      cmd = ctrl.step(make_obs(left_blinker=True, steering_torque=+1.25))
+    for _ in range(15):
+      cmd = ctrl.step(make_obs(left_blinker=True, steering_torque=+1.55))
     self.assertEqual(cmd.phase, TurnConfirmPhase.MANUAL_PAUSED)
     self.assertFalse(cmd.hold_blinker_lat)
+
+    # Reproduces 00000257--5: if driver goes straight & hands-off (>= 0.40s) before turning,
+    # armed_manual_steer auto-recovers to INTENT_ARMED so OFF->ON double-blink confirms cleanly!
+    for _ in range(40):
+      cmd = ctrl.step(make_obs(v_ego=1.5, left_blinker=True, steering_torque=0.0, steering_pressed=False, current_curvature=0.0))
+    self.assertEqual(cmd.phase, TurnConfirmPhase.INTENT_ARMED)
+    self.assertEqual(cmd.side, TurnSide.LEFT)
+    for _ in range(25):
+      cmd = ctrl.step(make_obs(v_ego=1.3, left_blinker=False))
+    self.assertEqual(cmd.phase, TurnConfirmPhase.REFLICK_GAP)
+    cmd_go = ctrl.step(make_obs(v_ego=1.3, left_blinker=True))
+    self.assertEqual(cmd_go.phase, TurnConfirmPhase.STEP_ON)
+    self.assertEqual(cmd_go.side, TurnSide.LEFT)
 
   def test_symmetric_opposite_torque_abort_vision_evasion_bsm_and_hazards(self):
     # RIGHT turn: +1.25 Nm transient EPAS spin inertia ignored; +1.55 Nm sustained (150ms) aborts
@@ -281,6 +294,31 @@ class TestTurnConfirmController(unittest.TestCase):
       max_cmd = max(max_cmd, cmd.desired_curvature)
     self.assertLessEqual(max_cmd, ctrl.cfg.kappa_right + 1e-6)
     self.assertAlmostEqual(max_cmd, ctrl.cfg.kappa_right, places=3)
+
+  def test_vision_guided_early_unwind_50_to_75_deg_and_25kph_lat_accel_cap(self):
+    # Reproduces 00000256--2: blink+pull at 22.8 km/h (6.33 m/s) arms & confirms with <= 2.6 m/s^2 cap,
+    # then once yaw passes 50 deg and modelV2 drops to +0.048, controller actively unwinds before 70 deg!
+    ctrl = TurnConfirmController()
+    for _ in range(20):
+      cmd = ctrl.step(make_obs(v_ego=6.33, right_blinker=True, stalk_confirm=False))
+      self.assertEqual(cmd.phase, TurnConfirmPhase.INTENT_ARMED)
+    cmd = ctrl.step(make_obs(v_ego=6.33, right_blinker=True, stalk_confirm=True))
+    self.assertEqual(cmd.phase, TurnConfirmPhase.STEP_ON)
+    # Ramp at 22.8 km/h -> curvature capped by 2.6 / 6.33^2 ~= 0.0649 (never jumps to 0.095 at 23 km/h)
+    for _ in range(100):
+      cmd = ctrl.step(make_obs(v_ego=6.33, right_blinker=True, yaw_rate_rad_s=0.25))
+    self.assertLessEqual(cmd.desired_curvature, 2.6 / (6.33 ** 2) + 1e-3)
+
+    # Now slow to 9 km/h (2.5 m/s) and advance yaw through 70 deg as modelV2 sees exit street (mvC=+0.048)
+    for _ in range(400):
+      mv_c = 0.095 if ctrl.total_yaw_deg < 52.0 else max(0.048, 0.095 - (ctrl.total_yaw_deg - 52.0) * 0.0026)
+      cmd = ctrl.step(make_obs(v_ego=2.5, right_blinker=True, yaw_rate_rad_s=math.radians(20.0), model_curvature=mv_c))
+      if ctrl.total_yaw_deg >= 70.0:
+        break
+    self.assertGreaterEqual(ctrl.total_yaw_deg, 70.0)
+    # By 70 deg yaw, controller must have ALREADY unwound well below full 0.095 lock!
+    self.assertLess(cmd.desired_curvature, 0.068)
+    self.assertGreater(cmd.desired_curvature, 0.045)
 
   def test_early_road_lock_painted_left_and_unpainted_right(self):
     # Painted exit lock on LEFT turn
@@ -447,12 +485,12 @@ class TestTurnConfirmController(unittest.TestCase):
     self.assertEqual(cmd_early.phase, TurnConfirmPhase.INTENT_ARMED)
 
   def test_stalk_pull_ignored_at_high_speed_or_blindspot_or_mid_turn(self):
-    # High speed (> 20 km/h) -> never confirms
+    # High speed (> 25 km/h) -> never confirms
     ctrl = TurnConfirmController()
     for _ in range(25):
-      cmd = ctrl.step(make_obs(v_ego=7.0, right_blinker=True, stalk_confirm=False))
+      cmd = ctrl.step(make_obs(v_ego=7.5, right_blinker=True, stalk_confirm=False))
       self.assertEqual(cmd.phase, TurnConfirmPhase.IDLE)
-    cmd_hi = ctrl.step(make_obs(v_ego=7.0, right_blinker=True, stalk_confirm=True))
+    cmd_hi = ctrl.step(make_obs(v_ego=7.5, right_blinker=True, stalk_confirm=True))
     self.assertEqual(cmd_hi.phase, TurnConfirmPhase.IDLE)
 
     # Extra pull mid-turn does NOT reset yaw or bypass +/-95 deg cap

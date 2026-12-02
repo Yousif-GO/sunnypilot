@@ -2,7 +2,7 @@
 
 Human-in-the-loop lateral-only turn confirmation protocol hardware-verified on
 2023 Tesla Model Y Party CAN (0x311 UI_warning):
-  1. 1st Blinker (L or R) at v <= 20 km/h (or braking straight into <= 20 km/h)
+  1. 1st Blinker (L or R) at v <= 25 km/h (or braking straight into <= 25 km/h)
      -> INTENT_ARMED: holds uncontaminated Desire.none lane-keep (no premature turn).
   2. Confirmation (blinker stays continuously ON, OR fallback OFF->ON <= 1.5 s):
      - Primary (Tesla A harness, ON + pull): quick left-stalk pull back
@@ -48,11 +48,15 @@ class TurnConfirmConfig:
   # Right turns hug inside curb (~205 deg); left turns cross wider intersection (~162 deg)
   kappa_right: float = 0.095         # 1/m (~205 deg right wheel)
   kappa_left: float = 0.075          # 1/m (~162 deg left wheel, magnitude)
+  max_lat_accel_ms2: float = 2.6     # 0.265 g lateral accel cap (gentle entry if confirmed at 20-25 km/h)
   max_off_kappa: float = 0.035       # 1/m (~75 deg) upper curvature clamp during exit blend
   max_total_yaw_deg: float = 95.0    # HARD CAP on cumulative yaw from initialization
-  taper_band_deg: float = 25.0       # smooth linear taper into modelV2 over final 25 deg (70 -> 95 deg)
-  taper_min_scale: float = 0.10      # 10% floor (~20 deg) so turn smoothly reaches 95 deg cap without stalling
-  max_curv_slew_rate: float = 0.12   # 1/m/s (~250 deg/s) smooth post-ramp curvature slew cap
+  unwind_start_deg: float = 50.0     # begin blending toward exit-street modelV2 at 50 deg yaw
+  unwind_vision_band_deg: float = 25.0  # ramp modelV2 exit tracking 0% -> 100% over 50 -> 75 deg
+  unwind_floor_ratio: float = 0.40   # gentle anti-stall floor if modelV2 goes blank on unpainted roads
+  taper_band_deg: float = 20.0       # cap ceiling smoothly tapers over final 20 deg (75 -> 95 deg)
+  taper_min_scale: float = 0.18      # smooth terminal floor so blind turns still reach 95 deg cleanly
+  max_curv_slew_rate: float = 0.075  # 1/m/s (~160 deg/s) smooth human-like unwind without EPAS spikes
 
   # Confirmation timing (0x311 UI_warning stalk pull-back OR fallback OFF -> ON -> OFF -> ON)
   min_first_blink_s: float = 0.05    # reject single-frame CAN glitches before arming gap
@@ -61,12 +65,21 @@ class TurnConfirmConfig:
   hazards_debounce_s: float = 0.25   # reject 100ms 0x311 L<->R stalk-swap overlap; abort real hazards
 
   # Speed & geometry gates
-  v_init_max_ms: float = 5.56        # 20.0 km/h max speed to arm/confirm a turn
-  v_abort_ms: float = 7.0            # 25.2 km/h speed runaway abort
+  v_init_max_ms: float = 6.95        # 25.0 km/h max speed to arm/confirm a turn (allows blink+pull while braking)
+  v_abort_ms: float = 8.35           # 30.0 km/h speed runaway abort
   v_hold_min_ms: float = 0.5         # 1.8 km/h standstill hold threshold
   max_arm_curvature: float = 0.020   # ~43 deg wheel; refuse arming if already mid-turn
   high_speed_turn_curvature: float = 0.012  # ~26 deg wheel; latch MANUAL_PAUSED on high-speed curves/slip lanes
   ramp_s: float = 0.85               # smooth cosine S-curve ramp-in duration (zero start/stop jerk)
+
+  # Armed manual-steer yield & hands-off straight recovery
+  armed_manual_instant_nm: float = 2.20
+  armed_manual_pressed_nm: float = 1.15
+  armed_manual_pressed_debounce_s: float = 0.20
+  armed_manual_torque_nm: float = 1.45
+  armed_manual_debounce_s: float = 0.15
+  manual_pause_recover_s: float = 0.40       # auto-rearm if driver goes straight & hands-off before turn
+  manual_pause_recover_torque_nm: float = 0.40
 
   # Opposite-direction light-touch abort (calibrated above 00000252 hands-free EPAS spin inertia)
   opp_abort_torque_nm: float = 1.45
@@ -82,7 +95,7 @@ class TurnConfirmConfig:
   painted_lock_s: float = 0.25
 
   unpainted_lock_min_yaw_deg: float = 65.0
-  unpainted_lock_max_ystd10: float = 0.10
+  unpainted_lock_max_ystd10: float = 0.12
   unpainted_lock_max_curv: float = 0.020
   unpainted_lock_s: float = 0.30
 
@@ -173,6 +186,8 @@ class TurnConfirmController:
     self._last_cmd_curv = 0.0
     self._opp_abort_s = 0.0
     self._opp_pressed_s = 0.0
+    self._armed_pressed_s = 0.0
+    self._manual_recover_s = 0.0
     self._hazards_s = 0.0
     self._evasion_s = 0.0
     self._painted_lock_s = 0.0
@@ -206,6 +221,8 @@ class TurnConfirmController:
     self.phase = phase
     self._opp_abort_s = 0.0
     self._opp_pressed_s = 0.0
+    self._armed_pressed_s = 0.0
+    self._manual_recover_s = 0.0
     self._hazards_s = 0.0
     self._evasion_s = 0.0
     return self._cmd(obs, override_active=False, hold_blinker_lat=False,
@@ -256,19 +273,23 @@ class TurnConfirmController:
     return self._opp_abort_s + 1e-9 >= cfg.opp_abort_debounce_s
 
   def _check_armed_manual_steer(self, obs: TurnConfirmObservation) -> bool:
-    """In INTENT_ARMED (1st blinker only), yielding to manual steering in EITHER direction
-    prevents fighting the driver if they choose to steer the turn manually without confirming."""
+    """In INTENT_ARMED (1st blinker only), yield cleanly if the driver chooses to steer manually,
+    while ignoring brief light hand rests while braking straight into an intersection."""
     cfg = self.cfg
     mag = abs(obs.steering_torque)
-    if mag >= 1.80:
+    if mag >= cfg.armed_manual_instant_nm:
       return True
-    if obs.steering_pressed and mag >= 0.80:
+    if obs.steering_pressed and mag >= cfg.armed_manual_pressed_nm:
+      self._armed_pressed_s += obs.dt
+    else:
+      self._armed_pressed_s = 0.0
+    if self._armed_pressed_s + 1e-9 >= cfg.armed_manual_pressed_debounce_s:
       return True
-    if mag >= 1.15:
+    if mag >= cfg.armed_manual_torque_nm:
       self._opp_abort_s += obs.dt
     else:
       self._opp_abort_s = 0.0
-    return self._opp_abort_s + 1e-9 >= 0.08
+    return self._opp_abort_s + 1e-9 >= cfg.armed_manual_debounce_s
 
   def _arm(self, side: TurnSide) -> None:
     self.phase = TurnConfirmPhase.INTENT_ARMED
@@ -276,6 +297,8 @@ class TurnConfirmController:
     self._armed_on_s = 0.0
     self._gap_s = 0.0
     self._opp_abort_s = 0.0
+    self._armed_pressed_s = 0.0
+    self._manual_recover_s = 0.0
 
   def _start_confirmed_turn(self, start_curv: float, *, at_standstill: bool) -> None:
     self.total_yaw_deg = 0.0
@@ -332,14 +355,34 @@ class TurnConfirmController:
   def _step_on_cmd(self, obs: TurnConfirmObservation, model_curv: float) -> TurnConfirmCommand:
     cfg = self.cfg
     s = float(self.side.value)
-    kappa_max = self._kappa_on_mag()
-    remaining_deg = cfg.max_total_yaw_deg - self.total_yaw_deg
-    taper = _clamp(remaining_deg / max(cfg.taper_band_deg, 1e-3), cfg.taper_min_scale, 1.0)
-    # Cap active turn strictly at kappa_max (never chase noisy modelV2 spikes above kappa_max),
-    # and smoothly blend into exit-road modelV2 curvature over the final taper_band_deg (70 -> 95 deg).
+    # Physics lateral-accel cap keeps entry smooth when confirmed at 20-25 km/h
+    # and opens to full kappa_right/kappa_left as driver slows below ~19 km/h.
+    v_sq = max(obs.v_ego * obs.v_ego, 1.0)
+    kappa_max = min(self._kappa_on_mag(), cfg.max_lat_accel_ms2 / v_sq)
     clamped_model_signed = _clamp(s * model_curv, -cfg.max_off_kappa, kappa_max)
-    target_mag = max(taper * kappa_max, taper * kappa_max + (1.0 - taper) * clamped_model_signed)
-    target_mag = min(target_mag, kappa_max)
+
+    # Hard-cap ceiling guarantees smooth taper over final 75 -> 95 deg even if modelV2 spikes high.
+    rem_unwind = cfg.max_total_yaw_deg - self.total_yaw_deg
+    cap_frac = _clamp(rem_unwind / max(cfg.taper_band_deg, 1e-3), cfg.taper_min_scale, 1.0)
+    cap_ceiling = cap_frac * kappa_max
+
+    # Vision-guided exit unwind (50 -> 75 deg): whenever modelV2 sees the exit road (non-zero
+    # curvature, visible lane lines, or tight path confidence), smoothly blend onto modelV2
+    # instead of holding full lock until 70+ deg. If modelV2 is completely blind/blank
+    # (0 curvature + no lanes + high uncertainty), keep cap_ceiling so the 95 deg arc finishes cleanly.
+    vision_sees_exit = (
+      abs(model_curv) >= 0.005
+      or obs.lane_prob_max >= 0.25
+      or obs.pos_ystd10 <= cfg.unpainted_lock_max_ystd10
+    )
+    if vision_sees_exit:
+      model_w = _clamp((self.total_yaw_deg - cfg.unwind_start_deg) / max(cfg.unwind_vision_band_deg, 1e-3), 0.0, 1.0)
+      blended = (1.0 - model_w) * kappa_max + model_w * clamped_model_signed
+      floor_frac = _clamp(rem_unwind / max(cfg.max_total_yaw_deg - cfg.unwind_start_deg, 1e-3), cfg.taper_min_scale, 1.0)
+      min_floor = floor_frac * cfg.unwind_floor_ratio * kappa_max
+      target_mag = _clamp(max(blended, min_floor), -cfg.max_off_kappa, min(kappa_max, cap_ceiling))
+    else:
+      target_mag = min(kappa_max, cap_ceiling)
     target_curv = s * target_mag
 
     self._ramp_elapsed_s += obs.dt
@@ -349,7 +392,7 @@ class TurnConfirmController:
       smooth_alpha = 0.5 * (1.0 - math.cos(math.pi * alpha))
       cmd_curv = self._ramp_start_curv + smooth_alpha * (target_curv - self._ramp_start_curv)
     else:
-      # Post-ramp slew limit so 70 -> 95 deg exit taper unwinds smoothly without torque spikes
+      # Post-ramp slew limit so 50 -> 95 deg exit unwind stays smooth without EPAS inertia spikes
       max_delta = max(cfg.max_curv_slew_rate, 1e-3) * obs.dt
       cmd_curv = self._last_cmd_curv + _clamp(target_curv - self._last_cmd_curv, -max_delta, max_delta)
 
@@ -432,7 +475,31 @@ class TurnConfirmController:
     if self._target_blindspot(obs, active_side):
       return self._abort(obs, "blindspot")
 
-    # 5. Latched fail-passive states stay paused until blinker clears
+    # 5. Latched fail-passive states stay paused until blinker clears — EXCEPT when
+    #    MANUAL_PAUSED came only from a brief armed_manual_steer hand nudge and the driver
+    #    returns straight & hands-off before the turn (auto-recovers to INTENT_ARMED so
+    #    a clean blink+pull or OFF->ON double-blink at the intersection isn't swallowed).
+    if self.phase == TurnConfirmPhase.MANUAL_PAUSED and self._reason == "armed_manual_steer":
+      straight_hands_off = (
+        active_side == self.side
+        and obs.v_ego <= cfg.v_init_max_ms
+        and abs(obs.current_curvature) <= cfg.max_arm_curvature
+        and not obs.steering_pressed
+        and abs(obs.steering_torque) < cfg.manual_pause_recover_torque_nm
+      )
+      if straight_hands_off:
+        self._manual_recover_s += obs.dt
+        if self._manual_recover_s + 1e-9 >= cfg.manual_pause_recover_s:
+          self._arm(active_side)
+          self._armed_on_s = cfg.min_stalk_confirm_arm_s
+          side_tag = "right" if self.side == TurnSide.RIGHT else "left"
+          return self._cmd(obs, override_active=False, hold_blinker_lat=True,
+                           desired_curvature=model_curv, reason=f"armed_{side_tag}_wait_confirm")
+      else:
+        self._manual_recover_s = 0.0
+      return self._cmd(obs, override_active=False, hold_blinker_lat=False,
+                       desired_curvature=model_curv, reason=self._reason)
+
     if self.phase in (TurnConfirmPhase.ABORTED, TurnConfirmPhase.MANUAL_PAUSED):
       return self._cmd(obs, override_active=False, hold_blinker_lat=False,
                        desired_curvature=model_curv, reason=self._reason)
