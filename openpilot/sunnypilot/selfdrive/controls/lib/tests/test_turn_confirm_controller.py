@@ -542,14 +542,18 @@ class TestTurnConfirmController(unittest.TestCase):
     self.assertFalse(cmd.override_active)
 
     v = 3.6
-    curv = x = y = psi = 0.0
+    # Model real rigid-body Tesla geometry: rear axle starts -1.85m behind windshield GPS origin (0, 0)
+    lever_m = ctrl.cfg.osm_gps_to_rear_axle_m
+    curv = y = psi = 0.0
+    x = -lever_m
     approached_straight = False
     for _ in range(2000):
       curv += (cmd.desired_curvature - curv) * (0.01 / 0.15)
       psi += v * curv * 0.01
       x += v * math.cos(psi) * 0.01
       y += v * math.sin(psi) * 0.01
-      if 4.0 <= x <= 6.0 and abs(y) < 0.2:
+      x_gps = x + lever_m * math.cos(psi)
+      if 3.0 <= x_gps <= 5.5 and abs(y) < 0.2:
         approached_straight = True
       cmd = ctrl.step(make_obs(
         v_ego=v, yaw_rate_rad_s=v * curv, current_curvature=curv,
@@ -560,8 +564,10 @@ class TestTurnConfirmController(unittest.TestCase):
 
     self.assertTrue(approached_straight, "Car must drive straight through lead-in before corner")
     self.assertEqual(cmd.phase, TurnConfirmPhase.LOCKED)
-    # Must land squarely on the near-side right lane (x_target = 15.15m +/- 0.9m), NOT 4.7m early!
+    # Physical car body & windshield GPS must land squarely on near-side right lane (15.15m +/- 1.0m)
+    x_gps_end = x + lever_m * math.cos(psi)
     self.assertAlmostEqual(x, 15.15, delta=1.0)
+    self.assertAlmostEqual(x_gps_end, 15.15, delta=1.0)
     self.assertAlmostEqual(math.degrees(psi), 90.3, delta=8.0)
 
   def test_osm_left_turn_clears_stop_line_into_far_side_right_hand_lane(self):
@@ -578,7 +584,9 @@ class TestTurnConfirmController(unittest.TestCase):
     self.assertEqual(cmd.reason, "osm_approach_l")
 
     v = 3.0
-    curv = x = y = psi = 0.0
+    lever_m = ctrl.cfg.osm_gps_to_rear_axle_m
+    curv = y = psi = 0.0
+    x = -lever_m
     for _ in range(2200):
       curv += (cmd.desired_curvature - curv) * (0.01 / 0.15)
       psi += v * curv * 0.01
@@ -592,9 +600,12 @@ class TestTurnConfirmController(unittest.TestCase):
         break
 
     self.assertEqual(cmd.phase, TurnConfirmPhase.LOCKED)
-    # CRITICAL: x MUST be >= 13.8m (in the FAR-SIDE legal right lane ~15.05m, NEVER oncoming < 13.3m!)
+    # CRITICAL: both rear axle and GPS antenna MUST land in FAR-SIDE legal right lane (~15.05m)
+    x_gps_end = x + lever_m * math.cos(psi)
     self.assertGreater(x, 13.8)
     self.assertLess(x, 16.2)
+    self.assertGreater(x_gps_end, 13.8)
+    self.assertLess(x_gps_end, 16.2)
     self.assertAlmostEqual(math.degrees(psi), -91.0, delta=8.0)
 
   def test_osm_planner_rejects_wrong_way_oneway_and_finds_legal_exit(self):

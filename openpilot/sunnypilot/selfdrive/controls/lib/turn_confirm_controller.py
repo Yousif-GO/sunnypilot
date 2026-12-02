@@ -68,11 +68,12 @@ class TurnConfirmConfig:
   max_curv_slew_rate: float = 0.085  # 1/m/s (~185 deg/s) smooth slew cap without EPAS spikes
 
   # OSM SD-Map Geometric Path + 100 Hz Pure-Pursuit parameters
-  osm_right_radius_m: float = 9.0    # matches Muscat residential corner mouths without late turn-in
-  osm_left_radius_m: float = 10.5    # clean left-turn sweep around intersection center into right lane
+  osm_gps_to_rear_axle_m: float = 1.85  # comma four windshield GNSS antenna sits ~1.85m ahead of rear axle
+  osm_right_radius_m: float = 10.5   # matches Muscat residential corner mouths with lever-arm offset
+  osm_left_radius_m: float = 11.5    # clean left-turn sweep around intersection center into far-side right lane
   osm_min_setback_m: float = 4.5     # min Bezier corner setback if driver confirms close to apex
   osm_max_kappa: float = 0.112       # 1/m (~243 deg wheel) smooth wide-approach ceiling with unwind headroom
-  osm_tight_max_kappa: float = 0.145 # 1/m (~315 deg wheel) tight stop-line confirm ceiling (x_apex < 9.5m)
+  osm_tight_max_kappa: float = 0.145 # 1/m (~315 deg wheel) tight stop-line confirm ceiling (x_apex < 10.5m)
   osm_max_lead_in_m: float = 58.0    # max straight approach distance before corner (supports early confirms)
   osm_lead_in_margin_m: float = 2.3  # base margin before Bezier P0 (+0.35*v lag compensation)
   osm_lead_in_time_s: float = 0.35
@@ -235,15 +236,18 @@ def build_osm_turn_path(geom: OsmTurnGeometry, side: TurnSide, cfg: TurnConfirmC
   if abs(uy) < 0.5:
     return None
 
-  # Right-hand normal vector pointing to the RIGHT of exit direction (Oman right-hand traffic)
+  # Right-hand normal vector pointing to the RIGHT of exit direction (Oman right-hand traffic).
+  # Shift junction_fwd_m by +osm_gps_to_rear_axle_m to express the intersection in the rear-axle
+  # odometry frame (comma four GNSS sits ~1.85m forward of rear axle; omitting this causes a 1.85m
+  # early cut on both Left and Right 90-deg turns).
   nx, ny = -uy, ux
-  tx = geom.junction_fwd_m + geom.exit_lane_offset_m * nx
+  tx = geom.junction_fwd_m + cfg.osm_gps_to_rear_axle_m + geom.exit_lane_offset_m * nx
   ty = geom.junction_right_m + geom.exit_lane_offset_m * ny
 
   # Intersect ego approach line (y = 0) with the exit target right-hand lane line
   s_corner = -ty / uy
   x_apex = tx + s_corner * ux
-  if x_apex < 1.5 or x_apex > (cfg.osm_max_lead_in_m + 14.0):
+  if x_apex < 1.5 or x_apex > (cfg.osm_max_lead_in_m + 18.0):
     return None
 
   r_nom = cfg.osm_right_radius_m if side == TurnSide.RIGHT else cfg.osm_left_radius_m
@@ -650,7 +654,7 @@ class TurnConfirmController:
 
     # 4. 100 Hz closed-loop Pure-Pursuit tracking onto right-hand exit lane
     d_avail = max(cfg.osm_min_setback_m, path.x_apex)
-    is_tight_confirm = d_avail < 8.5
+    is_tight_confirm = d_avail < 9.5
     ld_min = cfg.pp_tight_lookahead_m if is_tight_confirm else cfg.pp_min_lookahead_m
     ld = _clamp(ld_min + cfg.pp_lookahead_gain_s * obs.v_ego, ld_min, cfg.pp_max_lookahead_m)
     gx, gy = self._pure_pursuit_target(path, ld)
@@ -662,9 +666,9 @@ class TurnConfirmController:
     dist_sq = max(local_x * local_x + local_y * local_y, 1.0)
     pp_curv = 2.0 * local_y / dist_sq
 
-    # Adaptive kinematic feasibility bounds: wide approaches stay gentle (<= 0.105 1/m),
+    # Adaptive kinematic feasibility bounds: wide approaches stay gentle (<= 0.112 1/m),
     # tight stop-line confirms allow up to 0.145 1/m (still bounded by 2.6 m/s^2 lat accel).
-    base_max_k = _clamp(1.04 / d_avail, cfg.osm_max_kappa, cfg.osm_tight_max_kappa) if d_avail < 9.5 else cfg.osm_max_kappa
+    base_max_k = _clamp(1.04 / d_avail, cfg.osm_max_kappa, cfg.osm_tight_max_kappa) if d_avail < 10.5 else cfg.osm_max_kappa
     v_sq = max(obs.v_ego * obs.v_ego, 1.0)
     max_k = min(base_max_k, cfg.max_lat_accel_ms2 / v_sq)
     pp_curv = _clamp(pp_curv, -max_k, max_k)
