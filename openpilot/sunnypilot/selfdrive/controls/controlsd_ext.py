@@ -143,8 +143,10 @@ class ControlsExt(ModelStateBase):
           self._gps_bearing_valid = True
         planner.warm_tile(self._gps_lat, self._gps_lon)
 
-    # Active turns already locked their frozen path at confirmation; skip redundant map queries mid-turn
-    if self.turn_confirm.phase in (TurnConfirmPhase.TURN_HOLD_STOP, TurnConfirmPhase.STEP_ON, TurnConfirmPhase.LOCKED):
+    # Once the actual turn arc starts (or LOCKED), path is frozen — skip redundant map queries mid-turn.
+    # Keep 5 Hz queries active during TURN_HOLD_STOP and straight osm_approach so long approaches stay GPS-anchored.
+    if (self.turn_confirm.phase == TurnConfirmPhase.LOCKED
+        or (self.turn_confirm.phase == TurnConfirmPhase.STEP_ON and self.turn_confirm.turn_arc_started)):
       return self._osm_cached_turn
 
     side = 1 if (right_blinker and not left_blinker) else (-1 if (left_blinker and not right_blinker) else 0)

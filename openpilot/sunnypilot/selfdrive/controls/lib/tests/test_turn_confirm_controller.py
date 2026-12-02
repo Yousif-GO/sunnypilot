@@ -640,6 +640,94 @@ class TestTurnConfirmController(unittest.TestCase):
     self.assertEqual(cmd2.phase, TurnConfirmPhase.ABORTED)
     self.assertEqual(cmd2.reason, "same_dir_override")
 
+  def test_osm_tight_stopline_turn_unwinds_cleanly_without_full_lock_stick(self):
+    # Reproduces 00000262--5 (Right @ fwd=9.0m) & 00000262--7 (Left @ fwd=5.3m) with real Tesla
+    # 1.14x low-speed steer gain + 0.30s EPAS lag: verifies smooth exit unwind (never stuck at full lock).
+    for side, fwd, exit_deg, v_ego in [
+      (TurnSide.RIGHT, 9.0, +88.3, 2.36),
+      (TurnSide.LEFT, 5.3, -86.0, 2.78),
+    ]:
+      ctrl = TurnConfirmController()
+      geom = OsmTurnGeometry(
+        junction_fwd_m=fwd, junction_right_m=-1.2, exit_heading_deg=exit_deg,
+        exit_lane_offset_m=1.75, one_way=False, highway_class="residential", way_id=334938207,
+      )
+      lb, rb = (side == TurnSide.LEFT), (side == TurnSide.RIGHT)
+      for _ in range(20):
+        ctrl.step(make_obs(v_ego=v_ego, left_blinker=lb, right_blinker=rb, osm_turn=geom))
+      ctrl.step(make_obs(v_ego=v_ego, left_blinker=lb, right_blinker=rb, stalk_confirm=True, osm_turn=geom))
+
+      x = y = psi = cur_k = peak_k = 0.0
+      k_at_75 = k_at_80 = None
+      s = float(side.value)
+      dt = 0.01
+      cmd = None
+      for _ in range(1500):
+        rem = s * (exit_deg - math.degrees(psi))
+        mv = s * max(0.0, (rem / 25.0) * 0.04) if rem < 25.0 else 0.0
+        lp = 0.6 if rem < 10.0 else 0.2
+        cmd = ctrl.step(make_obs(
+          dt=dt, v_ego=v_ego, yaw_rate_rad_s=v_ego * cur_k * 1.14, current_curvature=cur_k,
+          left_blinker=lb, right_blinker=rb, model_curvature=mv, lane_prob_max=lp,
+          pos_ystd10=0.08 if rem < 10.0 else 0.5, osm_turn=geom,
+        ))
+        if cmd.phase == TurnConfirmPhase.LOCKED:
+          break
+        cur_k += (dt / 0.30) * (cmd.desired_curvature - cur_k)
+        peak_k = max(peak_k, abs(cmd.desired_curvature))
+        psi_m = psi + 0.5 * (v_ego * cur_k * 1.14) * dt
+        x += v_ego * math.cos(psi_m) * dt
+        y += v_ego * math.sin(psi_m) * dt
+        psi += (v_ego * cur_k * 1.14) * dt
+        if k_at_75 is None and s * math.degrees(psi) >= 75.0:
+          k_at_75 = abs(cmd.desired_curvature)
+        if k_at_80 is None and s * math.degrees(psi) >= 80.0:
+          k_at_80 = abs(cmd.desired_curvature)
+
+      self.assertEqual(cmd.phase, TurnConfirmPhase.LOCKED)
+      self.assertEqual(cmd.reason, "osm_vision_lock")
+      self.assertLessEqual(peak_k, 0.146)
+      self.assertIsNotNone(k_at_75)
+      self.assertLess(k_at_75, 0.65 * peak_k)  # actively unwinding well before 75 deg!
+      if k_at_80 is not None:
+        self.assertLess(k_at_80, 0.40 * peak_k)
+
+  def test_osm_early_confirm_48m_holds_approach_and_reanchors_gps(self):
+    # Reproduces 00000262--3 T3 (confirming 48.1m before a tertiary T-junction):
+    # holds straight osm_approach_r (clamping opposite vision drift), re-anchors at 5 Hz GPS,
+    # and never triggers a blind immediate turn into the straight curb.
+    ctrl = TurnConfirmController()
+    v_ego = 5.0
+    g0 = OsmTurnGeometry(
+      junction_fwd_m=48.1, junction_right_m=1.9, exit_heading_deg=90.0,
+      exit_lane_offset_m=1.75, one_way=False, highway_class="tertiary", way_id=1390428917,
+    )
+    for _ in range(20):
+      ctrl.step(make_obs(v_ego=v_ego, right_blinker=True, osm_turn=g0))
+    cmd = ctrl.step(make_obs(v_ego=v_ego, right_blinker=True, stalk_confirm=True, osm_turn=g0))
+    self.assertEqual(cmd.phase, TurnConfirmPhase.STEP_ON)
+    self.assertEqual(cmd.reason, "osm_approach_r")
+    self.assertFalse(ctrl.turn_arc_started)
+
+    # Simulate 30m straight approach with opposite left modelV2 drift (-0.012 1/m) + 5 Hz GPS re-anchor
+    x_true = 0.0
+    g_cur = g0
+    for step in range(600):  # 6.0 s = 30 m
+      x_true += v_ego * 0.01
+      if step % 20 == 0:
+        g_cur = OsmTurnGeometry(
+          junction_fwd_m=48.1 - x_true, junction_right_m=1.9, exit_heading_deg=90.0,
+          exit_lane_offset_m=1.75, one_way=False, highway_class="tertiary", way_id=1390428917,
+        )
+      cmd = ctrl.step(make_obs(
+        v_ego=v_ego, right_blinker=True, model_curvature=-0.012, osm_turn=g_cur,
+      ))
+      if not ctrl.turn_arc_started:
+        # Opposite drift must stay clamped to >= -0.004 1/m
+        self.assertGreaterEqual(cmd.desired_curvature, -0.0041)
+    # Still safely approaching or just entering the real corner mouth (never blindly turned at x=5m)
+    self.assertEqual(cmd.phase, TurnConfirmPhase.STEP_ON)
+
 
 if __name__ == "__main__":
   unittest.main()

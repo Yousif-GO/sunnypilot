@@ -68,20 +68,28 @@ class TurnConfirmConfig:
   max_curv_slew_rate: float = 0.085  # 1/m/s (~185 deg/s) smooth slew cap without EPAS spikes
 
   # OSM SD-Map Geometric Path + 100 Hz Pure-Pursuit parameters
-  osm_right_radius_m: float = 7.5    # clean right-turn corner radius keeping rear tire off curb
-  osm_left_radius_m: float = 10.0    # clean left-turn sweep around intersection center into right lane
+  osm_right_radius_m: float = 9.0    # matches Muscat residential corner mouths without late turn-in
+  osm_left_radius_m: float = 10.5    # clean left-turn sweep around intersection center into right lane
   osm_min_setback_m: float = 4.5     # min Bezier corner setback if driver confirms close to apex
-  osm_max_kappa: float = 0.125       # 1/m (R_min=8.0m, ~272 deg Model Y wheel; handles tight lefts)
-  osm_max_lead_in_m: float = 28.0    # max straight approach distance before corner
-  osm_lead_in_margin_m: float = 1.8  # base margin before Bezier P0 (+0.35*v lag compensation)
+  osm_max_kappa: float = 0.112       # 1/m (~243 deg wheel) smooth wide-approach ceiling with unwind headroom
+  osm_tight_max_kappa: float = 0.145 # 1/m (~315 deg wheel) tight stop-line confirm ceiling (x_apex < 9.5m)
+  osm_max_lead_in_m: float = 58.0    # max straight approach distance before corner (supports early confirms)
+  osm_lead_in_margin_m: float = 2.3  # base margin before Bezier P0 (+0.35*v lag compensation)
   osm_lead_in_time_s: float = 0.35
-  pp_min_lookahead_m: float = 3.2    # Pure-Pursuit minimum lookahead (m)
-  pp_max_lookahead_m: float = 5.5    # Pure-Pursuit maximum lookahead (m)
+  osm_approach_max_opp_curv: float = 0.004  # prevent modelV2 from drifting away from upcoming corner
+  pp_min_lookahead_m: float = 3.5    # Pure-Pursuit minimum lookahead (m) for wide approaches
+  pp_tight_lookahead_m: float = 3.2  # Pure-Pursuit minimum lookahead (m) for tight stop-line confirms
+  pp_max_lookahead_m: float = 6.0    # Pure-Pursuit maximum lookahead (m)
   pp_lookahead_gain_s: float = 0.25  # speed-proportional lookahead (s)
-  osm_entry_slew_rate: float = 0.11  # 1/m/s (~240 deg/s) crisp yet smooth Bezier entry without double lag
-  osm_vision_blend_start_deg: float = 16.0  # start blending PP -> modelV2 when <= 16 deg from exit heading
+  osm_entry_slew_rate: float = 0.12  # 1/m/s (~260 deg/s) crisp yet smooth Bezier entry
+  osm_tight_entry_slew_rate: float = 0.15  # 1/m/s (~325 deg/s) responsive stop-line turn-in
+  osm_unwind_slew_rate: float = 0.14 # 1/m/s (~300 deg/s) smooth natural unwind out of corners
+  osm_exit_taper_start_deg: float = 26.0  # heading-proportional unwind ceiling below 26 deg remaining
+  osm_exit_taper_power: float = 1.05
+  osm_exit_taper_min_kappa: float = 0.018
+  osm_vision_blend_start_deg: float = 18.0  # start blending PP -> unwinding modelV2 at <= 18 deg remaining
   osm_vision_blend_end_deg: float = 3.0     # 100% modelV2 by 3 deg remaining
-  osm_lock_heading_deg: float = 8.0         # early LOCKED when aligned within 8 deg + modelV2 steady
+  osm_lock_heading_deg: float = 7.0         # early LOCKED when aligned within 7 deg + modelV2 steady
   osm_lock_max_curv: float = 0.025
   osm_lock_s: float = 0.25
   osm_heading_cap_margin_deg: float = 8.0   # hard heading cap = clamp(|exit_heading| + 8, 55, 125)
@@ -120,7 +128,7 @@ class TurnConfirmConfig:
   opp_abort_pressed_nm: float = 0.80
   opp_abort_debounce_s: float = 0.15
   opp_abort_pressed_debounce_s: float = 0.10
-  same_abort_pressed_nm: float = 1.60
+  same_abort_pressed_nm: float = 1.80
   same_abort_pressed_debounce_s: float = 0.15
   same_abort_instant_nm: float = 2.80
 
@@ -138,9 +146,9 @@ class TurnConfirmConfig:
   # Vision obstacle evasion veto & hard safety budgets
   vision_evasion_curv: float = 0.025
   vision_evasion_s: float = 0.10
-  max_active_time_s: float = 28.0
-  max_wall_time_s: float = 60.0
-  max_total_dist_m: float = 60.0     # accommodates up to 28m OSM approach + 25m intersection turn
+  max_active_time_s: float = 38.0
+  max_wall_time_s: float = 65.0
+  max_total_dist_m: float = 95.0     # accommodates up to 58m early OSM approach + 25m intersection turn
   max_dt_s: float = 0.20
 
 
@@ -245,7 +253,8 @@ def build_osm_turn_path(geom: OsmTurnGeometry, side: TurnSide, cfg: TurnConfirmC
   x_start = max(0.0, x_apex - d_in)
   if x_start > cfg.osm_max_lead_in_m:
     return None
-  d_out = d_nom
+  # Keep exit setback proportional when driver confirms tight against the apex
+  d_out = min(d_nom, d_in + 2.5)
 
   p0x, p0y = x_start, 0.0
   p3x, p3y = x_apex + d_out * ux, d_out * uy
@@ -327,8 +336,13 @@ class TurnConfirmController:
     self._odom_y = 0.0
     self._odom_psi = 0.0
     self._active_osm_path: _OsmActivePath | None = None
+    self._last_osm_turn_obj: OsmTurnGeometry | None = None
     self._path_idx = 0
     self._turn_arc_started = False
+
+  @property
+  def turn_arc_started(self) -> bool:
+    return self._turn_arc_started
 
   def _cmd(self, obs: TurnConfirmObservation, *, override_active: bool, hold_blinker_lat: bool,
            desired_curvature: float, reason: str) -> TurnConfirmCommand:
@@ -478,6 +492,7 @@ class TurnConfirmController:
       build_osm_turn_path(obs.osm_turn, self.side, self.cfg)
       if obs.osm_turn is not None else None
     )
+    self._last_osm_turn_obj = obs.osm_turn
     self._turn_arc_started = False
     if at_standstill:
       self.phase = TurnConfirmPhase.TURN_HOLD_STOP
@@ -585,13 +600,30 @@ class TurnConfirmController:
 
     # 1. Straight approach lead-in: stay on modelV2 lane-keep until approaching the real corner
     #    (eliminates early turning into right curbs and ensures left turns enter the intersection box).
+    #    Continuously re-anchor path from live 5 Hz GPS updates during long approaches to prevent drift.
     if not self._turn_arc_started:
+      if obs.osm_turn is not None and obs.osm_turn is not self._last_osm_turn_obj:
+        self._last_osm_turn_obj = obs.osm_turn
+        new_path = build_osm_turn_path(obs.osm_turn, self.side, cfg)
+        if new_path is not None:
+          expected_fwd = path.geom.junction_fwd_m - self._odom_x
+          if new_path.geom.way_id == path.geom.way_id or abs(new_path.geom.junction_fwd_m - expected_fwd) <= 6.0:
+            path = new_path
+            self._active_osm_path = new_path
+            self._odom_x = 0.0
+            self._odom_y = 0.0
+            self._odom_psi = 0.0
+            self._path_idx = 0
+
       margin_m = cfg.osm_lead_in_margin_m + cfg.osm_lead_in_time_s * obs.v_ego
       trigger_x = max(0.0, path.lead_in_m - margin_m)
       if self._odom_x < trigger_x:
+        # Clamp opposite-side modelV2 drift so the car doesn't wander away from the upcoming corner
+        opp_cap = cfg.osm_approach_max_opp_curv
+        approach_curv = max(model_curv, -opp_cap) if s > 0.0 else min(model_curv, opp_cap)
         self._last_cmd_curv = obs.current_curvature
-        return self._cmd(obs, override_active=False, hold_blinker_lat=True,
-                         desired_curvature=model_curv, reason=f"osm_approach_{side_tag}")
+        return self._cmd(obs, override_active=abs(approach_curv - model_curv) > 1e-5, hold_blinker_lat=True,
+                         desired_curvature=approach_curv, reason=f"osm_approach_{side_tag}")
       self._turn_arc_started = True
       self._ramp_elapsed_s = 0.0
       self._ramp_start_curv = obs.current_curvature
@@ -608,7 +640,7 @@ class TurnConfirmController:
       abs(model_curv) <= cfg.osm_lock_max_curv
       and (obs.lane_prob_max >= 0.30 or obs.pos_ystd10 <= 0.14)
     )
-    geom_aligned = (self._path_idx >= path.bezier_end_idx and abs(rem_deg) <= 10.0)
+    geom_aligned = (self._path_idx >= path.bezier_end_idx and abs(rem_deg) <= 7.0)
     if (rem_deg <= cfg.osm_lock_heading_deg and vision_aligned) or geom_aligned:
       self._osm_lock_s += obs.dt
       if self._osm_lock_s + 1e-9 >= cfg.osm_lock_s:
@@ -617,8 +649,10 @@ class TurnConfirmController:
       self._osm_lock_s = 0.0
 
     # 4. 100 Hz closed-loop Pure-Pursuit tracking onto right-hand exit lane
-    ld = _clamp(cfg.pp_min_lookahead_m + cfg.pp_lookahead_gain_s * obs.v_ego,
-                cfg.pp_min_lookahead_m, cfg.pp_max_lookahead_m)
+    d_avail = max(cfg.osm_min_setback_m, path.x_apex)
+    is_tight_confirm = d_avail < 8.5
+    ld_min = cfg.pp_tight_lookahead_m if is_tight_confirm else cfg.pp_min_lookahead_m
+    ld = _clamp(ld_min + cfg.pp_lookahead_gain_s * obs.v_ego, ld_min, cfg.pp_max_lookahead_m)
     gx, gy = self._pure_pursuit_target(path, ld)
     dx = gx - self._odom_x
     dy = gy - self._odom_y
@@ -628,23 +662,40 @@ class TurnConfirmController:
     dist_sq = max(local_x * local_x + local_y * local_y, 1.0)
     pp_curv = 2.0 * local_y / dist_sq
 
-    # Frenetix kinematic feasibility bounds (max curvature + 2.6 m/s^2 lateral accel)
+    # Adaptive kinematic feasibility bounds: wide approaches stay gentle (<= 0.105 1/m),
+    # tight stop-line confirms allow up to 0.145 1/m (still bounded by 2.6 m/s^2 lat accel).
+    base_max_k = _clamp(1.04 / d_avail, cfg.osm_max_kappa, cfg.osm_tight_max_kappa) if d_avail < 9.5 else cfg.osm_max_kappa
     v_sq = max(obs.v_ego * obs.v_ego, 1.0)
-    max_k = min(cfg.osm_max_kappa, cfg.max_lat_accel_ms2 / v_sq)
+    max_k = min(base_max_k, cfg.max_lat_accel_ms2 / v_sq)
     pp_curv = _clamp(pp_curv, -max_k, max_k)
 
-    # 5. Smooth vision handoff over final 25 -> 5 deg remaining heading
-    target_curv = pp_curv
-    if rem_deg <= cfg.osm_vision_blend_start_deg and abs(model_curv) <= 0.045:
-      span = max(cfg.osm_vision_blend_start_deg - cfg.osm_vision_blend_end_deg, 1e-3)
-      mv_w = _clamp((cfg.osm_vision_blend_start_deg - rem_deg) / span, 0.0, 1.0)
-      clamped_mv = _clamp(model_curv, -max_k, max_k)
-      target_curv = (1.0 - mv_w) * pp_curv + mv_w * clamped_mv
+    # Heading-proportional exit unwind ceiling: prevents Pure-Pursuit from staying pegged
+    # at full lock past ~62-70 deg even under odometry offset (only caps inward turn curvature).
+    if rem_deg <= cfg.osm_exit_taper_start_deg:
+      frac = _clamp(rem_deg / max(cfg.osm_exit_taper_start_deg, 1e-3), 0.0, 1.0)
+      exit_cap = max(cfg.osm_exit_taper_min_kappa, max_k * (frac ** cfg.osm_exit_taper_power))
+      if s > 0.0:
+        pp_curv = min(pp_curv, exit_cap)
+      else:
+        pp_curv = max(pp_curv, -exit_cap)
 
-    # 6. Vision inner-curb clearance guard + rate-limited tracking (Pure-Pursuit on a C2 Bezier
-    #    already ramps smoothly from 0, so we apply clean slew limiting without double cosine lag).
+    # 5. Smooth vision handoff over final 22 -> 4 deg remaining heading whenever modelV2 is unwinding
+    target_curv = pp_curv
+    if rem_deg <= cfg.osm_vision_blend_start_deg and obs.model_valid:
+      signed_mv = s * model_curv
+      signed_pp = s * pp_curv
+      # Blend when vision is already unwinding below Pure-Pursuit (or aligned near exit)
+      if -0.035 <= signed_mv <= max(signed_pp, cfg.osm_lock_max_curv):
+        span = max(cfg.osm_vision_blend_start_deg - cfg.osm_vision_blend_end_deg, 1e-3)
+        mv_w = _clamp((cfg.osm_vision_blend_start_deg - rem_deg) / span, 0.0, 1.0)
+        clamped_mv = _clamp(model_curv, -max_k, max_k)
+        target_curv = (1.0 - mv_w) * pp_curv + mv_w * clamped_mv
+
+    # 6. Vision inner-curb clearance guard + rate-limited tracking (crisp unwind slew rate
+    #    prevents wheel from lagging behind the exit taper at 10-15 km/h).
     target_curv = self._apply_curb_guard(obs, target_curv)
-    slew_rate = cfg.osm_entry_slew_rate if abs(target_curv) >= abs(self._last_cmd_curv) else cfg.max_curv_slew_rate
+    entry_slew = cfg.osm_tight_entry_slew_rate if is_tight_confirm else cfg.osm_entry_slew_rate
+    slew_rate = entry_slew if abs(target_curv) >= abs(self._last_cmd_curv) else cfg.osm_unwind_slew_rate
     max_delta = max(slew_rate, 1e-3) * obs.dt
     cmd_curv = self._last_cmd_curv + _clamp(target_curv - self._last_cmd_curv, -max_delta, max_delta)
     self._last_cmd_curv = cmd_curv
@@ -888,6 +939,11 @@ class TurnConfirmController:
       return self._abort(obs, "wall_timeout")
 
     if self.phase == TurnConfirmPhase.TURN_HOLD_STOP:
+      if obs.osm_turn is not None and obs.osm_turn is not self._last_osm_turn_obj:
+        self._last_osm_turn_obj = obs.osm_turn
+        new_path = build_osm_turn_path(obs.osm_turn, self.side, cfg)
+        if new_path is not None:
+          self._active_osm_path = new_path
       if obs.v_ego < cfg.v_hold_min_ms:
         return self._cmd(obs, override_active=True, hold_blinker_lat=True,
                          desired_curvature=self._last_cmd_curv, reason="confirmed_hold_stop")

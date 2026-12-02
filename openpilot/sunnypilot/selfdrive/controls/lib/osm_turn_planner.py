@@ -264,7 +264,7 @@ class OsmTurnPlanner:
     side: int,
     *,
     min_fwd_m: float = -2.5,
-    max_fwd_m: float = 36.0,
+    max_fwd_m: float = 65.0,
     max_lat_m: float = 11.0,
     min_turn_deg: float = 40.0,
     max_turn_deg: float = 140.0,
@@ -299,8 +299,8 @@ class OsmTurnPlanner:
     best_approach_dist = 1e9
 
     for w in nearby:
-      if not (w.min_lat - 0.0008 <= lat <= w.max_lat + 0.0008 and
-              w.min_lon - 0.0008 <= lon <= w.max_lon + 0.0008):
+      if not (w.min_lat - 0.0010 <= lat <= w.max_lat + 0.0010 and
+              w.min_lon - 0.0010 <= lon <= w.max_lon + 0.0010):
         continue
       pts = [_to_ego_frame(nlat, nlon, lat, lon, cos_h0, sin_h0, cos_lat0) for nlat, nlon in w.nodes]
       if len(pts) < 2:
