@@ -69,27 +69,30 @@ class TurnConfirmConfig:
 
   # OSM SD-Map Geometric Path + 100 Hz Pure-Pursuit parameters
   # Asymmetric right-hand-traffic geometry:
-  #   - RIGHT (near-side corner): wide swept Muscat radius (11.0m) + responsive 3.4m margin
-  #   - LEFT  (far-side box pivot): stay straight deep into intersection box, pivot R=7.4m so car
+  #   - RIGHT (near-side corner): wide swept Muscat radius (12.2m) + responsive 3.5m margin + 0.17 slew
+  #   - LEFT  (far-side box pivot): stay dead-straight deep into intersection box, pivot R=7.0m so car
   #     never cuts diagonally across the wrong-way oncoming lane at the cross-street mouth.
   osm_gps_to_rear_axle_m: float = 1.85  # comma four windshield GNSS antenna sits ~1.85m ahead of rear axle
-  osm_right_radius_m: float = 11.0   # responsive swept right corner matching Muscat residential mouths
-  osm_left_radius_m: float = 7.4     # box-pivot left turn clearing oncoming lane before entering cross street
+  osm_right_radius_m: float = 12.2   # responsive early swept right corner matching Muscat residential mouths
+  osm_left_radius_m: float = 7.0     # box-pivot left turn clearing oncoming lane before entering cross street
   osm_min_setback_m: float = 4.5     # min Bezier corner setback if driver confirms close to apex
   osm_max_kappa: float = 0.112       # 1/m (~243 deg wheel) smooth wide-approach right-turn ceiling
-  osm_left_max_kappa: float = 0.145  # 1/m (~315 deg wheel) crisp box-pivot left-turn ceiling
+  osm_left_max_kappa: float = 0.140  # 1/m (~304 deg cmd / ~346 deg actual w/ 1.14x gain -> inside 360 deg rack)
   osm_tight_max_kappa: float = 0.145 # 1/m (~315 deg wheel) tight stop-line confirm ceiling (x_apex < 10.5m)
-  osm_max_lead_in_m: float = 58.0    # max straight approach distance before corner (supports early confirms)
-  osm_right_lead_in_margin_m: float = 3.4  # responsive right-turn corner-mouth trigger (+0.45*v)
+  osm_max_lead_in_m: float = 80.0    # max straight approach distance before corner (prevents 65m+ blind fallback)
+  osm_right_lead_in_margin_m: float = 2.6  # responsive right-turn corner-mouth trigger (+0.45*v)
   osm_right_lead_in_time_s: float = 0.45
   osm_left_lead_in_margin_m: float = 0.8   # strict box-entry margin preventing early oncoming-lane cut (+0.20*v)
   osm_left_lead_in_time_s: float = 0.20
   osm_approach_max_opp_curv: float = 0.004  # prevent modelV2 from drifting away from upcoming corner
-  pp_min_lookahead_m: float = 3.5    # Pure-Pursuit minimum lookahead (m) for wide right approaches
+  osm_approach_left_max_inward_curv: float = 0.006   # ~13 deg max inward lane-keep during left approach
+  osm_approach_right_max_inward_curv: float = 0.010  # ~22 deg max inward lane-keep during right approach
+  osm_approach_hijack_curv: float = 0.025            # if modelV2 dives >54 deg early during approach, hold 0.0
+  pp_min_lookahead_m: float = 3.8    # Pure-Pursuit minimum lookahead (m) for responsive wide right approaches
   pp_tight_lookahead_m: float = 3.2  # Pure-Pursuit minimum lookahead (m) for left box-pivot & tight confirms
   pp_max_lookahead_m: float = 6.0    # Pure-Pursuit maximum lookahead (m)
   pp_lookahead_gain_s: float = 0.25  # speed-proportional lookahead (s)
-  osm_entry_slew_rate: float = 0.16  # 1/m/s (~345 deg/s) crisp right-turn initiation right at corner mouth
+  osm_entry_slew_rate: float = 0.17  # 1/m/s (~368 deg/s) crisp right-turn initiation right at corner mouth
   osm_tight_entry_slew_rate: float = 0.17  # 1/m/s (~368 deg/s) crisp left box-pivot & stop-line initiation
   osm_unwind_slew_rate: float = 0.14 # 1/m/s (~300 deg/s) smooth natural unwind out of corners
   osm_exit_taper_start_deg: float = 26.0  # heading-proportional unwind ceiling below 26 deg remaining
@@ -107,11 +110,14 @@ class TurnConfirmConfig:
   curb_guard_engage_m: float = 2.30   # inner curb distance at x=5m below which curvature is bounded
   curb_guard_margin_m: float = 1.20   # Tesla Model Y half-width (0.96m) + 0.24m safety buffer
 
-  # Confirmation timing (explicit double-blinker OFF->ON->OFF->ON; stalk-flash disabled by default
-  # to eliminate accidental 100ms highBeam/stalk-flex triggers when pressing left blinker down)
-  allow_stalk_confirm: bool = False
+  # Confirmation timing:
+  #   - Primary: Tesla 0x311 left-stalk pull-back (flash-to-pass) after >= 0.20s armed
+  #     (00000266 confirmed user relies on stalk pull on 17/17 turns; unconfirmed left turns
+  #      were caused by INTENT_ARMED modelV2 hijacks, now blocked by _armed_straight_cmd).
+  #   - Fallback: explicit double-blinker ON -> OFF -> ON within <= 0.85s.
+  allow_stalk_confirm: bool = True
   min_first_blink_s: float = 0.20
-  min_stalk_confirm_arm_s: float = 0.15
+  min_stalk_confirm_arm_s: float = 0.20
   reflick_window_s: float = 0.85
   hazards_debounce_s: float = 0.25
 
@@ -163,7 +169,7 @@ class TurnConfirmConfig:
   vision_evasion_s: float = 0.10
   max_active_time_s: float = 38.0
   max_wall_time_s: float = 65.0
-  max_total_dist_m: float = 95.0     # accommodates up to 58m early OSM approach + 25m intersection turn
+  max_total_dist_m: float = 115.0    # accommodates up to 80m early OSM approach + 25m intersection turn
   max_dt_s: float = 0.20
 
 
@@ -660,10 +666,13 @@ class TurnConfirmController:
         margin_m = cfg.osm_right_lead_in_margin_m + cfg.osm_right_lead_in_time_s * obs.v_ego
       trigger_x = max(0.0, path.lead_in_m - margin_m)
       if self._odom_x < trigger_x:
-        # Clamp both opposite drift AND premature inward modelV2 dive (especially left into oncoming!)
+        # Clamp both opposite drift AND premature inward modelV2 dive (especially left into oncoming!).
+        # If modelV2 tries to dive into the intersection early (>54 deg), hold 0.0 dead straight.
         opp_cap = cfg.osm_approach_max_opp_curv
-        inward_cap = cfg.armed_max_curv
-        if s > 0.0:
+        inward_cap = cfg.osm_approach_left_max_inward_curv if is_left else cfg.osm_approach_right_max_inward_curv
+        if s * model_curv > cfg.osm_approach_hijack_curv:
+          approach_curv = 0.0
+        elif s > 0.0:
           approach_curv = _clamp(model_curv, -opp_cap, inward_cap)
         else:
           approach_curv = _clamp(model_curv, -inward_cap, opp_cap)

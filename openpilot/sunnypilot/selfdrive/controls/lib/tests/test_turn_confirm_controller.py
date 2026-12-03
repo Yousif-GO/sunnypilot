@@ -729,18 +729,66 @@ class TestTurnConfirmController(unittest.TestCase):
     # Still safely approaching or just entering the real corner mouth (never blindly turned at x=5m)
     self.assertEqual(cmd.phase, TurnConfirmPhase.STEP_ON)
 
-  def test_default_config_blocks_accidental_stalk_flash_confirm(self):
-    # Reproduces 00000264--3 @ 1091.41s: single 100ms 0x311 highBeam/stalk-flex pulse while
-    # left blinker is on must NEVER trigger STEP_ON under default double-blinker-only config.
+  def test_default_config_stalk_confirm_requires_arm_debounce_and_blocks_flex(self):
+    # Reproduces 00000266 (17/17 deliberate stalk-pull confirms after >= 0.39s armed) while
+    # blocking simultaneous (< 0.20s) stalk-flex glitches when clicking the left blinker down.
     ctrl = TurnConfirmController()
-    for _ in range(30):
+    self.assertTrue(ctrl.cfg.allow_stalk_confirm)
+    # Simultaneous stalk flex at 0.08s armed must be rejected
+    for _ in range(8):
       cmd = ctrl.step(make_obs(v_ego=2.5, left_blinker=True, stalk_confirm=False))
       self.assertEqual(cmd.phase, TurnConfirmPhase.INTENT_ARMED)
-    for _ in range(10):  # 100ms stalk/highBeam blip
-      cmd = ctrl.step(make_obs(v_ego=2.5, left_blinker=True, stalk_confirm=True))
-      self.assertEqual(cmd.phase, TurnConfirmPhase.INTENT_ARMED)
-    cmd = ctrl.step(make_obs(v_ego=2.5, left_blinker=True, stalk_confirm=False))
+    cmd = ctrl.step(make_obs(v_ego=2.5, left_blinker=True, stalk_confirm=True))
     self.assertEqual(cmd.phase, TurnConfirmPhase.INTENT_ARMED)
+    # Release stalk and wait until >= 0.20s armed, then deliberate stalk pull confirms cleanly
+    for _ in range(15):
+      cmd = ctrl.step(make_obs(v_ego=2.5, left_blinker=True, stalk_confirm=False))
+      self.assertEqual(cmd.phase, TurnConfirmPhase.INTENT_ARMED)
+    cmd = ctrl.step(make_obs(v_ego=2.5, left_blinker=True, stalk_confirm=True))
+    self.assertEqual(cmd.phase, TurnConfirmPhase.STEP_ON)
+    # Optional config allow_stalk_confirm=False still disables stalk confirmation cleanly
+    ctrl_off = TurnConfirmController(TurnConfirmConfig(allow_stalk_confirm=False))
+    for _ in range(30):
+      ctrl_off.step(make_obs(v_ego=2.5, left_blinker=True, stalk_confirm=False))
+    cmd_off = ctrl_off.step(make_obs(v_ego=2.5, left_blinker=True, stalk_confirm=True))
+    self.assertEqual(cmd_off.phase, TurnConfirmPhase.INTENT_ARMED)
+
+  def test_osm_approach_left_blocks_premature_modelv2_dive_into_oncoming(self):
+    # Reproduces 00000266--17 L @ 3470.9s: during osm_approach_l 20m before intersection,
+    # modelV2 dove left early (-0.05 1/m) -> must clamp to 0.0 dead straight until intersection box!
+    geom = OsmTurnGeometry(
+      junction_fwd_m=34.4, junction_right_m=-3.5, exit_heading_deg=-90.0,
+      exit_lane_offset_m=1.75, one_way=False, highway_class="residential", way_id=589422096,
+    )
+    ctrl = TurnConfirmController()
+    for _ in range(25):
+      ctrl.step(make_obs(v_ego=6.0, left_blinker=True, osm_turn=geom))
+    cmd = ctrl.step(make_obs(v_ego=6.0, left_blinker=True, stalk_confirm=True, osm_turn=geom))
+    self.assertEqual(cmd.phase, TurnConfirmPhase.STEP_ON)
+    self.assertEqual(cmd.reason, "osm_approach_l")
+    # Model tries to dive hard left early (-0.06 1/m = +130 deg) -> snapped to 0.0 straight
+    cmd_dive = ctrl.step(make_obs(v_ego=4.5, left_blinker=True, model_curvature=-0.060, osm_turn=geom))
+    self.assertEqual(cmd_dive.reason, "osm_approach_l")
+    self.assertAlmostEqual(cmd_dive.desired_curvature, 0.0, places=5)
+    # Gentle left drift (-0.015 1/m) -> clamped to <= 0.006 1/m (~13 deg)
+    cmd_mild = ctrl.step(make_obs(v_ego=4.5, left_blinker=True, model_curvature=-0.015, osm_turn=geom))
+    self.assertEqual(cmd_mild.reason, "osm_approach_l")
+    self.assertGreaterEqual(cmd_mild.desired_curvature, -0.0061)
+
+  def test_osm_early_confirm_66m_uses_approach_not_blind_fallback(self):
+    # Reproduces 00000266--15 @ 3355.94s: intersection 65.8m ahead must enter osm_approach_l
+    # (straight lane-keep) instead of falling back to blind lead_in_l on a straight road!
+    geom = OsmTurnGeometry(
+      junction_fwd_m=65.8, junction_right_m=-3.7, exit_heading_deg=-91.0,
+      exit_lane_offset_m=1.75, one_way=False, highway_class="residential", way_id=589419798,
+    )
+    ctrl = TurnConfirmController()
+    for _ in range(25):
+      ctrl.step(make_obs(v_ego=6.3, left_blinker=True, osm_turn=geom))
+    cmd = ctrl.step(make_obs(v_ego=6.3, left_blinker=True, stalk_confirm=True, osm_turn=geom))
+    self.assertEqual(cmd.phase, TurnConfirmPhase.STEP_ON)
+    self.assertEqual(cmd.reason, "osm_approach_l")
+    self.assertFalse(ctrl.turn_arc_started)
 
   def test_intent_armed_clamps_modelv2_tjunction_hijack(self):
     # Reproduces 00000264--3 (+230 deg LEFT @ 1094s) & 00000264--4 (-304 deg RIGHT @ 1152s):

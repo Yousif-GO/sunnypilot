@@ -264,7 +264,7 @@ class OsmTurnPlanner:
     side: int,
     *,
     min_fwd_m: float = -2.5,
-    max_fwd_m: float = 65.0,
+    max_fwd_m: float = 85.0,
     max_lat_m: float = 7.5,
     min_turn_deg: float = 40.0,
     max_turn_deg: float = 140.0,
