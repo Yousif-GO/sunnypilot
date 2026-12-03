@@ -113,12 +113,12 @@ class Controls(ControlsExt):
     # Check which actuators can be enabled
     standstill = abs(CS.vEgo) <= max(self.CP.minSteerSpeed, 0.3) or CS.standstill
 
-    # custom-c4 (Stage 1): pause lateral steering on blinkers EXCEPT when TurnConfirmController
-    # holds lateral control for double-blinker confirmed low-speed turns (1st blinker = arm Desire.none,
-    # 2nd same-side blinker within 1.5s = confirm bounded +/-95 deg Left/Right turn; driver owns pedals).
+    # custom-c4 (Map-Based Turns v2): pause lateral steering on blinkers EXCEPT when MapTurnController
+    # holds lateral control to approach and track a mapped/calibrated intersection trajectory
+    # (zero confirmation required; human owns throttle & brake; passive on straight roads/lane changes).
     lat_ready = self.get_lat_active(self.sm, ignore_blinker=True) and not CS.steerFaultTemporary and \
                 not CS.steerFaultPermanent and (not standstill or self.CP.steerAtStandstill)
-    turn_cmd = self.update_turn_confirm(self.sm, DT_CTRL, lat_ready, self.curvature, self.calibrated_pose)
+    turn_cmd = self.update_map_turn(self.sm, DT_CTRL, lat_ready, self.curvature, self.calibrated_pose)
     _lat_active = self.get_lat_active(self.sm, ignore_blinker=turn_cmd.hold_blinker_lat)
     blinker_pause = (CS.leftBlinker or CS.rightBlinker) and not turn_cmd.hold_blinker_lat
     CC.latActive = _lat_active and not CS.steerFaultTemporary and not CS.steerFaultPermanent and \

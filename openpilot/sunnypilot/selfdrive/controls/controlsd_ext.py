@@ -17,8 +17,25 @@ from openpilot.sunnypilot import PARAMS_UPDATE_PERIOD
 from openpilot.sunnypilot.livedelay.helpers import get_lat_delay
 from openpilot.sunnypilot.modeld_v2.modeld_base import ModelStateBase
 from openpilot.sunnypilot.selfdrive.controls.lib.blinker_pause_lateral import BlinkerPauseLateral
+from openpilot.sunnypilot.selfdrive.controls.lib.intersection_calibrator import (
+  IntersectionCalibrationStore,
+  TurnCalibrationRecorder,
+)
 from openpilot.sunnypilot.selfdrive.controls.lib.lane_turn_desire import get_lane_turn_speed_limit_ms, is_right_turn_authorized
 from openpilot.sunnypilot.selfdrive.controls.lib.latcontrol_torque_v0 import LatControlTorque as LatControlTorqueV0
+from openpilot.sunnypilot.selfdrive.controls.lib.map_road_graph import (
+  IntersectionMatch,
+  MapRoadGraph,
+  enu_to_latlon,
+  shift_rear_axle_latlon,
+)
+from openpilot.sunnypilot.selfdrive.controls.lib.map_turn_trajectory import (
+  MapTurnCommand,
+  MapTurnController,
+  MapTurnObservation,
+  MapTurnPhase,
+  write_map_turn_hud_snapshot,
+)
 from openpilot.sunnypilot.selfdrive.controls.lib.osm_turn_planner import OsmTurnGeometry, OsmTurnPlanner
 from openpilot.sunnypilot.selfdrive.controls.lib.turn_confirm_controller import (
   TESLA_UI_WARNING_ADDR,
@@ -46,6 +63,7 @@ class ControlsExt(ModelStateBase):
     self._tesla_stalk_confirm = False
     self._tesla_stalk_last_t = -math.inf
     self._gps_sock = messaging.sub_sock('gpsLocationExternal')
+    self._gps_sp_sock = messaging.sub_sock('gpsLocationSP')
     self._gps_last_t = -math.inf
     self._gps_lat = 0.0
     self._gps_lon = 0.0
@@ -56,6 +74,26 @@ class ControlsExt(ModelStateBase):
     self._osm_last_query_t = -math.inf
     self._osm_last_side = 0
     self._osm_cached_turn: OsmTurnGeometry | None = None
+
+    # Map-Based Turns v2 (topological road graph + repeated-route calibration + HUD)
+    self._pose_lat = 0.0
+    self._pose_lon = 0.0
+    self._pose_hdg_deg = 0.0
+    self._pose_hacc = math.inf
+    self._pose_fused = False
+    self._pose_valid = False
+    self._pose_last_gps_t = -math.inf
+    self._map_road_graph = MapRoadGraph(async_load=True)
+    self._cal_store = IntersectionCalibrationStore(async_io=True)
+    self._cal_recorder = TurnCalibrationRecorder(self._map_road_graph, self._cal_store)
+    self.map_turn = MapTurnController()
+    self._prev_map_turn_phase = MapTurnPhase.IDLE
+    self._map_last_query_t = -math.inf
+    self._map_last_side = 0
+    self._map_cached_match: IntersectionMatch | None = None
+    self._map_prev_way_id: int | None = None
+    self._map_hud_last_t = -math.inf
+    self._map_hud_was_active = False
 
     cloudlog.info("controlsd_ext is waiting for CarParamsSP")
     self.CP_SP = messaging.log_from_bytes(params.get("CarParamsSP", block=True), custom.CarParamsSP)
@@ -185,6 +223,200 @@ class ControlsExt(ModelStateBase):
       return float(ys[-1]) if len(ys) else 10.0
 
     return _at_5m(re[0]), _at_5m(re[1]), float(stds[0]), float(stds[1])
+
+  @staticmethod
+  def _vision_ego_lane_offset(model_v2) -> float:
+    """Estimate ego lateral offset from its current real lane center (+right) at x=0."""
+    try:
+      lls = model_v2.laneLines
+      probs = model_v2.laneLineProbs
+      if len(lls) >= 3 and len(probs) >= 3 and float(probs[1]) >= 0.35 and float(probs[2]) >= 0.35:
+        if len(lls[1].y) > 0 and len(lls[2].y) > 0:
+          center_y = 0.5 * (float(lls[1].y[0]) + float(lls[2].y[0]))
+          if math.isfinite(center_y) and abs(center_y) <= 1.2:
+            # modelV2 +y = right: if lane center is +0.3m right, ego sits -0.3m left of center
+            return -center_y
+    except Exception:
+      pass
+    return 0.0
+
+  def _update_fused_rear_pose(self, dt: float, v_ego: float, yaw_rate_rad_s: float) -> tuple[float, float, float, bool]:
+    """Maintain smooth 100 Hz rear-axle (lat, lon, heading_deg) from 20 Hz gpsLocationSP + IMU."""
+    now = time.monotonic()
+    got_fresh_gps = False
+
+    gps_sp_sock = getattr(self, "_gps_sp_sock", None)
+    if gps_sp_sock is not None:
+      for msg in messaging.drain_sock(gps_sp_sock, wait_for_one=False):
+        g = msg.gpsLocationSP
+        if g.hasFix and g.gpsOK and math.isfinite(g.latitude) and math.isfinite(g.longitude) and math.isfinite(g.bearingDeg):
+          b_acc = float(g.bearingAccuracyDeg) if math.isfinite(g.bearingAccuracyDeg) else 180.0
+          if g.fused or b_acc <= 35.0:
+            self._pose_lat = float(g.latitude)
+            self._pose_lon = float(g.longitude)
+            self._pose_hdg_deg = float(g.bearingDeg) % 360.0
+            self._pose_hacc = float(g.horizontalAccuracy) if math.isfinite(g.horizontalAccuracy) else 10.0
+            self._pose_fused = bool(g.fused)
+            self._pose_valid = True
+            self._pose_last_gps_t = now
+            got_fresh_gps = True
+
+    # Fallback to raw gpsLocationExternal only if gpsLocationSP is silent (> 1.5 s)
+    gps_ext_sock = getattr(self, "_gps_sock", None)
+    if gps_ext_sock is not None and (now - getattr(self, "_pose_last_gps_t", -math.inf)) > 1.5:
+      for msg in messaging.drain_sock(gps_ext_sock, wait_for_one=False):
+        g = msg.gpsLocationExternal
+        if g.hasFix and math.isfinite(g.latitude) and math.isfinite(g.longitude):
+          b_acc = float(g.bearingAccuracyDeg) if math.isfinite(g.bearingAccuracyDeg) else 180.0
+          if math.isfinite(g.bearingDeg) and (float(g.speed) >= 0.6 and b_acc <= 30.0):
+            self._pose_lat = float(g.latitude)
+            self._pose_lon = float(g.longitude)
+            self._pose_hdg_deg = float(g.bearingDeg) % 360.0
+            self._pose_hacc = float(g.horizontalAccuracy) if math.isfinite(g.horizontalAccuracy) else 10.0
+            self._pose_fused = False
+            self._pose_valid = True
+            self._pose_last_gps_t = now
+            got_fresh_gps = True
+
+    if not getattr(self, "_pose_valid", False) or (now - self._pose_last_gps_t) > 2.5 or self._pose_hacc > 6.5:
+      return 0.0, 0.0, 0.0, False
+
+    # Between 20 Hz gpsLocationSP updates (0-50 ms), propagate smoothly at 100 Hz with vEgo + IMU yaw
+    if not got_fresh_gps and 0.0 < dt <= 0.1 and math.isfinite(v_ego) and math.isfinite(yaw_rate_rad_s):
+      hdg_rad = math.radians(self._pose_hdg_deg)
+      mid_hdg = hdg_rad + 0.5 * yaw_rate_rad_s * dt
+      de = v_ego * dt * math.sin(mid_hdg)
+      dn = v_ego * dt * math.cos(mid_hdg)
+      self._pose_lat, self._pose_lon = enu_to_latlon(de, dn, self._pose_lat, self._pose_lon)
+      self._pose_hdg_deg = (self._pose_hdg_deg + math.degrees(yaw_rate_rad_s * dt)) % 360.0
+
+    graph = getattr(self, "_map_road_graph", None)
+    if graph is not None:
+      graph.warm_tile(self._pose_lat, self._pose_lon)
+
+    lever_m = self.map_turn.cfg.gps_to_rear_axle_m
+    rear_lat, rear_lon = shift_rear_axle_latlon(self._pose_lat, self._pose_lon, self._pose_hdg_deg, lever_m)
+    return rear_lat, rear_lon, self._pose_hdg_deg, True
+
+  def _publish_map_turn_hud(self, cmd: MapTurnCommand, now: float) -> None:
+    active = cmd.phase in (MapTurnPhase.APPROACH, MapTurnPhase.TRACKING, MapTurnPhase.DONE)
+    if not active and not self._map_hud_was_active:
+      return
+    phase_changed = cmd.phase != self._prev_map_turn_phase
+    if not phase_changed and (now - self._map_hud_last_t) < 0.10:
+      return
+    self._map_hud_last_t = now
+    self._map_hud_was_active = active
+    payload = {
+      "t": round(now, 3),
+      "phase": cmd.phase.name,
+      "side": cmd.side.name,
+      "dist_m": round(cmd.dist_to_entry_m, 1),
+      "cal": cmd.calibrated,
+      "cal_n": cmd.cal_count,
+      "cte_m": round(cmd.cte_m, 2),
+      "pts": [[p[0], p[1]] for p in cmd.hud_ego_pts[:45]] if active else [],
+    }
+    write_map_turn_hud_snapshot(payload)
+
+  def update_map_turn(self, sm: messaging.SubMaster, dt: float, lat_ready: bool,
+                      current_curvature: float, calibrated_pose) -> MapTurnCommand:
+    """100 Hz Map-Based Per-Intersection Trajectory Planner, Tracker & Route Calibrator."""
+    CS = sm['carState']
+    model_v2 = sm['modelV2']
+    model_valid = bool(sm.alive['modelV2'] and sm.valid['modelV2'])
+    now = time.monotonic()
+
+    yaw_rate_rad_s = float(CS.vEgo * current_curvature)
+    if calibrated_pose is not None:
+      imu_yaw = float(calibrated_pose.angular_velocity.yaw)
+      if math.isfinite(imu_yaw):
+        yaw_rate_rad_s = imu_yaw
+
+    rear_lat, rear_lon, heading_deg, pose_valid = self._update_fused_rear_pose(dt, float(CS.vEgo), yaw_rate_rad_s)
+
+    # Passive 5 Hz repeated-route calibration recorder (learns from clean human & DONE turns; never yielded fights)
+    recorder = getattr(self, "_cal_recorder", None)
+    if recorder is not None and pose_valid:
+      allow_rec = self.map_turn.phase != MapTurnPhase.YIELDED
+      cal_updated = recorder.update(
+        now, rear_lat, rear_lon, heading_deg, float(CS.vEgo),
+        self._pose_hacc, self._pose_fused, allow_record=allow_rec,
+      )
+      if cal_updated is not None:
+        cloudlog.info(
+          f"map_turn_cal: saved {cal_updated.key} passes={cal_updated.count} pts={len(cal_updated.path_enu)}"
+        )
+
+    # Query topological road graph at 5 Hz while blinker ON and not yet locked in TRACKING/DONE
+    side = 1 if (CS.rightBlinker and not CS.leftBlinker) else (-1 if (CS.leftBlinker and not CS.rightBlinker) else 0)
+    match: IntersectionMatch | None = None
+    cal = None
+    graph = getattr(self, "_map_road_graph", None)
+    store = getattr(self, "_cal_store", None)
+
+    if side == 0 or not pose_valid or CS.vEgo > 8.5:
+      self._map_last_side = 0
+      self._map_cached_match = None
+    elif self.map_turn.phase in (MapTurnPhase.TRACKING, MapTurnPhase.DONE):
+      match = self._map_cached_match
+    elif graph is not None:
+      if side != self._map_last_side or (now - self._map_last_query_t) >= 0.20:
+        self._map_cached_match = graph.find_upcoming_intersection(
+          rear_lat, rear_lon, heading_deg, side, prev_way_id=self._map_prev_way_id,
+        )
+        if self._map_cached_match is not None:
+          self._map_prev_way_id = self._map_cached_match.in_way_id
+        self._map_last_side = side
+        self._map_last_query_t = now
+      match = self._map_cached_match
+
+    if match is not None and store is not None:
+      cal = store.get(match.intersection_key)
+
+    le_y5, re_y5, le_std, re_std = self._road_edge_y_at_5m(model_v2)
+    vis_off = self._vision_ego_lane_offset(model_v2) if model_valid else 0.0
+
+    obs = MapTurnObservation(
+      dt=dt,
+      enabled=bool(self.lane_turn_desire_enabled),
+      lat_ready=bool(lat_ready),
+      v_ego=float(CS.vEgo),
+      yaw_rate_rad_s=yaw_rate_rad_s,
+      current_curvature=float(current_curvature),
+      left_blinker=bool(CS.leftBlinker),
+      right_blinker=bool(CS.rightBlinker),
+      left_blindspot=bool(CS.leftBlindspot),
+      right_blindspot=bool(CS.rightBlindspot),
+      steering_pressed=bool(CS.steeringPressed),
+      steering_torque=float(CS.steeringTorque),
+      model_curvature=float(model_v2.action.desiredCurvature),
+      model_valid=model_valid,
+      rear_lat=rear_lat,
+      rear_lon=rear_lon,
+      heading_deg=heading_deg,
+      pose_valid=pose_valid,
+      intersection_match=match,
+      calibration=cal,
+      left_road_edge_y5=le_y5,
+      right_road_edge_y5=re_y5,
+      left_road_edge_std=le_std,
+      right_road_edge_std=re_std,
+      vision_lane_center_y0=vis_off,
+    )
+    cmd = self.map_turn.step(obs)
+    self._publish_map_turn_hud(cmd, now)
+
+    if cmd.phase != self._prev_map_turn_phase:
+      src = f"CAL({cmd.cal_count})" if cmd.calibrated else "OSM"
+      key_tag = f" key={cmd.intersection_key} src={src} dist={cmd.dist_to_entry_m:.1f}m" if cmd.intersection_key else ""
+      cloudlog.info(
+        f"map_turn: {self._prev_map_turn_phase.name} -> {cmd.phase.name} "
+        f"[{cmd.side.name}] ({cmd.reason}) yaw={cmd.total_yaw_deg:.1f}deg cte={cmd.cte_m:+.2f}m "
+        f"v={CS.vEgo * 3.6:.1f}kph{key_tag}"
+      )
+      self._prev_map_turn_phase = cmd.phase
+    return cmd
 
   def update_turn_confirm(self, sm: messaging.SubMaster, dt: float, lat_ready: bool,
                           current_curvature: float, calibrated_pose) -> TurnConfirmCommand:
