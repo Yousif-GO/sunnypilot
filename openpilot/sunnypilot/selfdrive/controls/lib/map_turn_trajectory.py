@@ -443,11 +443,7 @@ def build_intersection_trajectory(
 
   alpha = _clamp(abs(math.radians(match.turn_angle_deg)), math.radians(38.0), math.radians(135.0))
   wide_road_classes = ("tertiary", "secondary", "primary", "trunk", "tertiaryLink", "secondaryLink", "primaryLink")
-  is_boulevard = (
-    match.in_highway_class in wide_road_classes
-    or match.out_highway_class in wide_road_classes
-    or abs(lat_bias) >= 4.0
-  )
+  is_boulevard = match.in_highway_class in wide_road_classes
   if side == MapTurnSide.RIGHT:
     r_nom = c.osm_right_radius_m
   else:

@@ -378,22 +378,41 @@ class TestMapTurnSystem(unittest.TestCase):
     self.assertIsNotNone(traj_r)
     self.assertAlmostEqual(traj_r.applied_lat_bias_m, im_r.ego_lat_err_m, delta=0.1)
 
-    # Case 2: Left turn from residential onto wide tertiary boulevard uses wider R_left = 13.0 m (not tight 8.4 m!)
-    lat_l, lon_l = enu_to_latlon(1.75, -25.0, self.REF_LAT, self.REF_LON)
-    im_l = g.find_upcoming_intersection(lat_l, lon_l, 0.0, -1)
-    self.assertIsNotNone(im_l)
-    self.assertEqual(im_l.out_highway_class, "tertiary")
-    traj_blvd_l = build_intersection_trajectory(im_l)
-    self.assertIsNotNone(traj_blvd_l)
-    peak_k_blvd = max(abs(k) for k in traj_blvd_l.pts_kappa)
-
-    # Compare against standard residential-to-residential left turn (R = 8.4 m)
-    g_res = _build_synthetic_grid_graph(self.REF_LAT, self.REF_LON)
-    im_res_l = g_res.find_upcoming_intersection(lat_l, lon_l, 0.0, -1)
-    traj_res_l = build_intersection_trajectory(im_res_l)
-    peak_k_res = max(abs(k) for k in traj_res_l.pts_kappa)
+    # Case 2: Left turn FROM wide tertiary boulevard onto residential uses R_left = 13.0 m (like 0000026f 1390->3349)
+    # Westbound (270 deg) at E=+25.0, N=+1.75 (right-hand lane of tertiary w_blvd) turning left (south) onto w_exit
+    lat_from_blvd, lon_from_blvd = enu_to_latlon(25.0, 1.75, self.REF_LAT, self.REF_LON)
+    im_from_blvd = g.find_upcoming_intersection(lat_from_blvd, lon_from_blvd, 270.0, -1)
+    self.assertIsNotNone(im_from_blvd)
+    self.assertEqual(im_from_blvd.in_highway_class, "tertiary")
+    traj_from_blvd = build_intersection_trajectory(im_from_blvd)
+    self.assertIsNotNone(traj_from_blvd)
+    peak_k_blvd = max(abs(k) for k in traj_from_blvd.pts_kappa)
     self.assertLess(peak_k_blvd, 0.095, f"Boulevard left turn curvature too tight: {peak_k_blvd:.4f}")
-    self.assertLess(peak_k_blvd, peak_k_res * 0.78, "Boulevard left turn must be wider than residential 8.4 m")
+
+    # Case 3 (00000270 #6 & #8/#9 regression): residential -> tertiary AND residential -> residential with +5.25 m bias
+    # must stay on R_left = 8.4 m so corner setback does not trigger ~14.6 m early!
+    lat_l, lon_l = enu_to_latlon(1.75, -25.0, self.REF_LAT, self.REF_LON)
+    im_res_to_tert = g.find_upcoming_intersection(lat_l, lon_l, 0.0, -1)
+    self.assertIsNotNone(im_res_to_tert)
+    self.assertEqual(im_res_to_tert.in_highway_class, "residential")
+    self.assertEqual(im_res_to_tert.out_highway_class, "tertiary")
+    traj_res_to_tert = build_intersection_trajectory(im_res_to_tert)
+    self.assertIsNotNone(traj_res_to_tert)
+    peak_k_r2t = max(abs(k) for k in traj_res_to_tert.pts_kappa)
+    self.assertGreater(peak_k_r2t, 0.105, f"residential->tertiary must stay tight R=8.4m, got k={peak_k_r2t:.4f}")
+    self.assertLess(
+      traj_res_to_tert.s_exit - traj_res_to_tert.s_entry,
+      traj_from_blvd.s_exit - traj_from_blvd.s_entry - 4.0,
+    )
+
+    g_res = _build_synthetic_grid_graph(self.REF_LAT, self.REF_LON)
+    lat_bias, lon_bias = enu_to_latlon(1.75 + 5.25, -25.0, self.REF_LAT, self.REF_LON)
+    im_res_bias = g_res.find_upcoming_intersection(lat_bias, lon_bias, 0.0, -1)
+    self.assertIsNotNone(im_res_bias)
+    traj_res_bias = build_intersection_trajectory(im_res_bias, approach_lat_bias_m=im_res_bias.ego_lat_err_m)
+    self.assertIsNotNone(traj_res_bias)
+    peak_k_bias = max(abs(k) for k in traj_res_bias.pts_kappa)
+    self.assertGreater(peak_k_bias, 0.105, f"+5.25m offset residential left turn must stay R=8.4m, got k={peak_k_bias:.4f}")
 
   def test_transient_lat_not_ready_during_approach_recovers_without_latching_yield(self):
     g = _build_synthetic_grid_graph(self.REF_LAT, self.REF_LON)
