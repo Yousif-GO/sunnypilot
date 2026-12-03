@@ -361,7 +361,8 @@ class ControlsExt(ModelStateBase):
     elif self.map_turn.phase in (MapTurnPhase.TRACKING, MapTurnPhase.DONE):
       match = self._map_cached_match
     elif graph is not None:
-      if side != self._map_last_side or (now - self._map_last_query_t) >= 0.20:
+      query_period = 0.40 if self._map_cached_match is not None else 0.20
+      if side != self._map_last_side or (now - self._map_last_query_t) >= query_period:
         self._map_cached_match = graph.find_upcoming_intersection(
           rear_lat, rear_lon, heading_deg, side, prev_way_id=self._map_prev_way_id,
         )

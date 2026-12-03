@@ -83,13 +83,17 @@ class MapTurnConfig:
 
   # Fresh OSM intersection geometry (when not yet route-calibrated)
   osm_right_radius_m: float = 10.0       # Muscat swept near-side right turn clearing inner curb
-  osm_left_radius_m: float = 8.4         # Far-side box-pivot left turn clearing oncoming lane without rack saturation
+  osm_left_radius_m: float = 8.4         # Residential far-side box-pivot left turn clearing oncoming lane
+  osm_left_boulevard_radius_m: float = 13.0  # Wide boulevard/collector left turn (e.g. tertiary/divided roads)
   osm_min_setback_m: float = 4.2
   osm_right_entry_lead_m: float = 2.0    # begin TRACKING 2.0 m before Bezier tangent (smooth ramp-in)
   osm_left_entry_lead_m: float = 1.6     # compensate 0.30 s EPAS lag so box-pivot starts right at P0
   cal_entry_lead_m: float = 1.6          # calibrated path entry pre-lead (m)
-  max_approach_lat_bias_m: float = 5.5   # cancels up to +/-5.5 m OSM digitization offset (e.g. 334938207)
+  max_approach_lat_bias_m: float = 9.0   # cancels up to +/-9.0 m OSM/wide-boulevard offset (e.g. 334938205)
   max_cal_fine_trim_m: float = 0.75      # small live trim allowed on top of route-calibrated path
+  approach_traj_rebuild_s: float = 0.50  # min interval (s) between APPROACH trajectory rebuilds (<= 2 Hz!)
+  approach_bias_rebuild_m: float = 0.25  # rebuild cached APPROACH trajectory only if bias shifts >= 0.25 m
+  hud_update_period_s: float = 0.10      # compute ego-projected HUD points at 10 Hz instead of 100 Hz
 
   # Straight approach lane-keep guard (prevents modelV2 diving early before s_entry)
   approach_max_opp_curv: float = 0.005
@@ -438,7 +442,16 @@ def build_intersection_trajectory(
   apex_n = p1n + t_in * in_un
 
   alpha = _clamp(abs(math.radians(match.turn_angle_deg)), math.radians(38.0), math.radians(135.0))
-  r_nom = c.osm_right_radius_m if side == MapTurnSide.RIGHT else c.osm_left_radius_m
+  wide_road_classes = ("tertiary", "secondary", "primary", "trunk", "tertiaryLink", "secondaryLink", "primaryLink")
+  is_boulevard = (
+    match.in_highway_class in wide_road_classes
+    or match.out_highway_class in wide_road_classes
+    or abs(lat_bias) >= 4.0
+  )
+  if side == MapTurnSide.RIGHT:
+    r_nom = c.osm_right_radius_m
+  else:
+    r_nom = c.osm_left_boulevard_radius_m if is_boulevard else c.osm_left_radius_m
   d_nom = max(c.osm_min_setback_m, r_nom * math.tan(0.5 * alpha))
 
   p0e, p0n = apex_e - d_nom * in_ue, apex_n - d_nom * in_un
@@ -576,6 +589,8 @@ class MapTurnController:
     self._approach_bias_m = 0.0
     self._approach_bias_init = False
     self._approach_bias_key = ""
+    self._approach_rebuild_s = 0.0
+    self._hud_pts_s = 0.0
     self._hazards_s = 0.0
     self._opp_pressed_s = 0.0
     self._opp_torque_s = 0.0
@@ -776,6 +791,9 @@ class MapTurnController:
 
     # 6. Safety prerequisites
     if not obs.lat_ready:
+      if self.phase in (MapTurnPhase.IDLE, MapTurnPhase.APPROACH):
+        self.reset()
+        return self._cmd(obs, override_active=False, hold_blinker_lat=False, desired_curvature=mc, reason="lat_not_ready")
       return self._yield(obs, "lat_not_ready")
     if self._target_blindspot(obs, active_side):
       return self._yield(obs, "blindspot")
@@ -809,6 +827,8 @@ class MapTurnController:
       if self.phase == MapTurnPhase.YIELDED:
         return self._cmd(obs, override_active=False, hold_blinker_lat=False, desired_curvature=mc, reason=self._reason)
 
+    entered_tracking_now = False
+
     # 9. IDLE or APPROACH -> require a real topological mapped intersection in blinker direction
     if self.phase in (MapTurnPhase.IDLE, MapTurnPhase.APPROACH):
       if obs.v_ego > cfg.v_approach_max_ms:
@@ -826,27 +846,60 @@ class MapTurnController:
         return self._cmd(obs, override_active=False, hold_blinker_lat=False, desired_curvature=mc, reason="no_mapped_turn")
 
       bias_m = self._update_approach_bias(obs, match)
-      traj = build_intersection_trajectory(match, obs.calibration, approach_lat_bias_m=bias_m, cfg=cfg)
-      if traj is None:
-        self.reset()
-        return self._cmd(obs, override_active=False, hold_blinker_lat=False, desired_curvature=mc, reason="invalid_trajectory")
+      self._approach_rebuild_s += obs.dt
+      self._hud_pts_s += obs.dt
+
+      cal_active = bool(obs.calibration is not None and len(obs.calibration.path_enu) >= 20)
+      cal_count = int(obs.calibration.count) if cal_active else 0
+      bias_limit = cfg.max_cal_fine_trim_m if cal_active else cfg.max_approach_lat_bias_m
+      eff_bias_m = _clamp(bias_m, -bias_limit, bias_limit)
+
+      cached = self._active_traj
+      need_rebuild = (
+        cached is None
+        or cached.key != match.intersection_key
+        or cached.side != active_side
+        or cached.calibrated != cal_active
+        or cached.cal_count != cal_count
+        or (
+          self._approach_rebuild_s + 1e-9 >= cfg.approach_traj_rebuild_s
+          and abs(eff_bias_m - cached.applied_lat_bias_m) >= cfg.approach_bias_rebuild_m
+        )
+      )
+      if need_rebuild:
+        traj = build_intersection_trajectory(match, obs.calibration, approach_lat_bias_m=bias_m, cfg=cfg)
+        if traj is None:
+          self.reset()
+          return self._cmd(obs, override_active=False, hold_blinker_lat=False, desired_curvature=mc, reason="invalid_trajectory")
+        self._active_traj = traj
+        self._approach_rebuild_s = 0.0
+      else:
+        traj = cached
 
       self.side = active_side
-      self._active_traj = traj
       ego_e, ego_n = latlon_to_enu(obs.rear_lat, obs.rear_lon, traj.j_lat, traj.j_lon)
       ego_hdg_rad = math.radians(obs.heading_deg)
-      idx = traj.closest_index(ego_e, ego_n)
+      if need_rebuild:
+        idx = traj.closest_index(ego_e, ego_n, start_idx=0)
+      else:
+        idx = traj.closest_index(ego_e, ego_n, start_idx=self._path_idx, window=60)
       self._path_idx = idx
       s_ego = traj.pts_s[idx]
       dist_to_entry = traj.s_entry - s_ego
-      hud_pts = tuple(traj.to_ego_points(ego_e, ego_n, ego_hdg_rad, start_idx=idx,
-                                         camera_fwd_offset_m=cfg.gps_to_rear_axle_m))
-      self._last_hud_pts = hud_pts
 
       # Past intersection exit already -> ignore
       if s_ego >= traj.s_exit - 1.0:
         self.reset()
         return self._cmd(obs, override_active=False, hold_blinker_lat=False, desired_curvature=mc, reason="past_intersection")
+
+      if (need_rebuild or self.phase == MapTurnPhase.IDLE or not self._last_hud_pts
+          or self._hud_pts_s + 1e-9 >= cfg.hud_update_period_s):
+        hud_pts = tuple(traj.to_ego_points(ego_e, ego_n, ego_hdg_rad, start_idx=idx,
+                                           camera_fwd_offset_m=cfg.gps_to_rear_axle_m))
+        self._last_hud_pts = hud_pts
+        self._hud_pts_s = 0.0
+      else:
+        hud_pts = self._last_hud_pts
 
       # Check automatic transition into TRACKING as soon as rear axle reaches s_entry!
       if dist_to_entry <= 0.0 and obs.v_ego <= cfg.v_track_entry_max_ms:
@@ -854,6 +907,7 @@ class MapTurnController:
         self._tracking_time_s = 0.0
         self._total_yaw_deg = 0.0
         self._last_cmd_curv = obs.current_curvature
+        entered_tracking_now = True
         # Fall through immediately into TRACKING on this tick!
       else:
         self.phase = MapTurnPhase.APPROACH
@@ -915,9 +969,16 @@ class MapTurnController:
     if abs(cte_m) > cfg.max_offpath_m:
       return self._yield(obs, "off_path_abort", from_approach=False)
 
-    hud_pts = tuple(traj.to_ego_points(ego_e, ego_n, ego_hdg_rad, start_idx=idx,
-                                       camera_fwd_offset_m=cfg.gps_to_rear_axle_m))
-    self._last_hud_pts = hud_pts
+    if not entered_tracking_now:
+      self._hud_pts_s += obs.dt
+    if (not self._last_hud_pts or self._hud_pts_s + 1e-9 >= cfg.hud_update_period_s
+        or (entered_tracking_now and self._hud_pts_s > 0.0)):
+      hud_pts = tuple(traj.to_ego_points(ego_e, ego_n, ego_hdg_rad, start_idx=idx,
+                                         camera_fwd_offset_m=cfg.gps_to_rear_axle_m))
+      self._last_hud_pts = hud_pts
+      self._hud_pts_s = 0.0
+    else:
+      hud_pts = self._last_hud_pts
 
     # Standstill hold (driver stopped for cross traffic): freeze steering gently until gas pressed
     if obs.v_ego < cfg.v_standstill_ms:

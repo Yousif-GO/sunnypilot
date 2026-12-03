@@ -1,4 +1,5 @@
 """Comprehensive unit & closed-loop tests for Map-Based Per-Intersection Turns (v2)."""
+from dataclasses import replace
 from pathlib import Path
 import json
 import math
@@ -6,6 +7,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 import numpy as np
 
@@ -310,6 +312,132 @@ class TestMapTurnSystem(unittest.TestCase):
       loaded = json.loads(hpath.read_text(encoding="utf-8"))
       self.assertEqual(loaded["phase"], "APPROACH")
       self.assertEqual(len(loaded["pts"]), 2)
+
+  def test_approach_trajectory_cached_across_ticks_and_rebuilds_only_on_bias_shift(self):
+    g = _build_synthetic_grid_graph(self.REF_LAT, self.REF_LON)
+    ctrl = MapTurnController()
+    lat0, lon0 = enu_to_latlon(1.75, -30.0, self.REF_LAT, self.REF_LON)
+    im = g.find_upcoming_intersection(lat0, lon0, 0.0, +1)
+    self.assertIsNotNone(im)
+
+    with mock.patch(
+      "openpilot.sunnypilot.selfdrive.controls.lib.map_turn_trajectory.build_intersection_trajectory",
+      wraps=build_intersection_trajectory,
+    ) as spy_build:
+      # 100 ticks (1.0 s) approaching steadily along OSM right lane -> must build ONCE, not 100x!
+      for i in range(100):
+        n_pos = -30.0 + 0.04 * i
+        lat, lon = enu_to_latlon(1.75, n_pos, self.REF_LAT, self.REF_LON)
+        cmd = ctrl.step(MapTurnObservation(
+          dt=0.01, enabled=True, lat_ready=True, v_ego=4.0,
+          yaw_rate_rad_s=0.0, current_curvature=0.0,
+          left_blinker=False, right_blinker=True,
+          left_blindspot=False, right_blindspot=False,
+          steering_pressed=False, steering_torque=0.0,
+          model_curvature=0.0, model_valid=True,
+          rear_lat=lat, rear_lon=lon, heading_deg=0.0, pose_valid=True,
+          intersection_match=im,
+        ))
+        self.assertEqual(cmd.phase, MapTurnPhase.APPROACH)
+        self.assertGreater(len(cmd.hud_ego_pts), 5)
+      self.assertEqual(spy_build.call_count, 1, "Cached APPROACH trajectory must not rebuild when bias is steady")
+
+      # Shift lateral error by +1.0 m (simulating real road offset settling) over 0.65 s -> at most 1-2 paced rebuilds
+      im_shifted = replace(im, ego_lat_err_m=im.ego_lat_err_m + 1.0)
+      for i in range(65):
+        n_pos = -26.0 + 0.04 * i
+        lat, lon = enu_to_latlon(2.75, n_pos, self.REF_LAT, self.REF_LON)
+        cmd = ctrl.step(MapTurnObservation(
+          dt=0.01, enabled=True, lat_ready=True, v_ego=4.0,
+          yaw_rate_rad_s=0.0, current_curvature=0.0,
+          left_blinker=False, right_blinker=True,
+          left_blindspot=False, right_blindspot=False,
+          steering_pressed=False, steering_torque=0.0,
+          model_curvature=0.0, model_valid=True,
+          rear_lat=lat, rear_lon=lon, heading_deg=0.0, pose_valid=True,
+          intersection_match=im_shifted,
+        ))
+      self.assertLessEqual(spy_build.call_count, 3, "Rebuilds during bias shift must stay paced <= 2 Hz")
+      self.assertGreaterEqual(spy_build.call_count, 2, "Must rebuild once bias shifts >= 0.25 m")
+
+  def test_wide_divided_road_offset_and_boulevard_left_turn_radius(self):
+    # Way 500: residential side street; Way 600: wide divided tertiary boulevard
+    w_res = _make_way(500, [(0.0, -60.0), (0.0, 0.0)], self.REF_LAT, self.REF_LON, hcls="residential")
+    w_blvd = _make_way(600, [(-70.0, 0.0), (0.0, 0.0), (70.0, 0.0)], self.REF_LAT, self.REF_LON, hcls="tertiary")
+    w_exit = _make_way(700, [(0.0, 0.0), (0.0, -60.0)], self.REF_LAT, self.REF_LON, hcls="residential")
+    tile = RoadGraphTile("boulevard", [w_res, w_blvd, w_exit])
+    g = MapRoadGraph(async_load=False, preloaded_tile=tile)
+
+    # Case 1: Approaching along wide divided boulevard at +8.24 m lateral offset (like Muscat way 334938205!)
+    # Heading East (+90 deg): right of East is South (-N), so +8.24 m right of centerline is N = -8.24 m
+    lat_w, lon_w = enu_to_latlon(-25.0, -8.24, self.REF_LAT, self.REF_LON)
+    im_r = g.find_upcoming_intersection(lat_w, lon_w, 90.0, +1)
+    self.assertIsNotNone(im_r, "Wide divided boulevard at +8.24 m OSM offset must match within 14 m")
+    self.assertGreater(im_r.ego_lat_err_m, 6.0)
+    traj_r = build_intersection_trajectory(im_r, approach_lat_bias_m=im_r.ego_lat_err_m)
+    self.assertIsNotNone(traj_r)
+    self.assertAlmostEqual(traj_r.applied_lat_bias_m, im_r.ego_lat_err_m, delta=0.1)
+
+    # Case 2: Left turn from residential onto wide tertiary boulevard uses wider R_left = 13.0 m (not tight 8.4 m!)
+    lat_l, lon_l = enu_to_latlon(1.75, -25.0, self.REF_LAT, self.REF_LON)
+    im_l = g.find_upcoming_intersection(lat_l, lon_l, 0.0, -1)
+    self.assertIsNotNone(im_l)
+    self.assertEqual(im_l.out_highway_class, "tertiary")
+    traj_blvd_l = build_intersection_trajectory(im_l)
+    self.assertIsNotNone(traj_blvd_l)
+    peak_k_blvd = max(abs(k) for k in traj_blvd_l.pts_kappa)
+
+    # Compare against standard residential-to-residential left turn (R = 8.4 m)
+    g_res = _build_synthetic_grid_graph(self.REF_LAT, self.REF_LON)
+    im_res_l = g_res.find_upcoming_intersection(lat_l, lon_l, 0.0, -1)
+    traj_res_l = build_intersection_trajectory(im_res_l)
+    peak_k_res = max(abs(k) for k in traj_res_l.pts_kappa)
+    self.assertLess(peak_k_blvd, 0.095, f"Boulevard left turn curvature too tight: {peak_k_blvd:.4f}")
+    self.assertLess(peak_k_blvd, peak_k_res * 0.78, "Boulevard left turn must be wider than residential 8.4 m")
+
+  def test_transient_lat_not_ready_during_approach_recovers_without_latching_yield(self):
+    g = _build_synthetic_grid_graph(self.REF_LAT, self.REF_LON)
+    ctrl = MapTurnController()
+    lat, lon = enu_to_latlon(1.75, -25.0, self.REF_LAT, self.REF_LON)
+    im = g.find_upcoming_intersection(lat, lon, 0.0, +1)
+
+    def _obs(lat_ready: bool, n_pos: float) -> MapTurnObservation:
+      la, lo = enu_to_latlon(1.75, n_pos, self.REF_LAT, self.REF_LON)
+      return MapTurnObservation(
+        dt=0.01, enabled=True, lat_ready=lat_ready, v_ego=4.0,
+        yaw_rate_rad_s=0.0, current_curvature=0.0,
+        left_blinker=False, right_blinker=True,
+        left_blindspot=False, right_blindspot=False,
+        steering_pressed=False, steering_torque=0.0,
+        model_curvature=0.0, model_valid=True,
+        rear_lat=la, rear_lon=lo, heading_deg=0.0, pose_valid=True,
+        intersection_match=im,
+      )
+
+    # Enter APPROACH
+    cmd1 = ctrl.step(_obs(True, -25.0))
+    self.assertEqual(cmd1.phase, MapTurnPhase.APPROACH)
+
+    # Transient lat_ready=False during APPROACH -> must reset to passive IDLE (NOT latch YIELDED!)
+    for _ in range(15):
+      cmd_drop = ctrl.step(_obs(False, -24.0))
+      self.assertEqual(cmd_drop.phase, MapTurnPhase.IDLE)
+      self.assertEqual(cmd_drop.reason, "lat_not_ready")
+      self.assertFalse(cmd_drop.override_active)
+      self.assertFalse(cmd_drop.hold_blinker_lat)
+
+    # When lat_ready recovers while still approaching -> must seamlessly re-enter APPROACH
+    cmd_rec = ctrl.step(_obs(True, -23.0))
+    self.assertEqual(cmd_rec.phase, MapTurnPhase.APPROACH)
+    self.assertEqual(cmd_rec.reason, "map_approach_r")
+
+    # Contrast: dropping lat_ready DURING active TRACKING must permanently latch YIELDED!
+    cmd_tr = ctrl.step(_obs(True, -8.0))
+    self.assertEqual(cmd_tr.phase, MapTurnPhase.TRACKING)
+    cmd_y = ctrl.step(_obs(False, -8.0))
+    self.assertEqual(cmd_y.phase, MapTurnPhase.YIELDED)
+    cmd_still_y = ctrl.step(_obs(True, -8.0))
+    self.assertEqual(cmd_still_y.phase, MapTurnPhase.YIELDED)
 
 
 if __name__ == "__main__":

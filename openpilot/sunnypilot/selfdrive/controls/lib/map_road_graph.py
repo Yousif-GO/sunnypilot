@@ -397,7 +397,7 @@ class MapRoadGraph:
     heading_deg: float,
     *,
     prev_way_id: int | None = None,
-    max_lat_dist_m: float = 10.0,
+    max_lat_dist_m: float = 14.0,
     max_heading_err_deg: float = 38.0,
   ) -> EgoRoadMatch | None:
     """Snap vehicle pose (lat, lon, heading_deg) to the best directed OSM road segment."""
@@ -414,8 +414,8 @@ class MapRoadGraph:
 
     for w_idx in tile.nearby_way_indices(lat, lon):
       w = tile.ways[w_idx]
-      if not (w.min_lat - 0.0004 <= lat <= w.max_lat + 0.0004 and
-              w.min_lon - 0.0004 <= lon <= w.max_lon + 0.0004):
+      if not (w.min_lat - 0.0005 <= lat <= w.max_lat + 0.0005 and
+              w.min_lon - 0.0005 <= lon <= w.max_lon + 0.0005):
         continue
       pts = [latlon_to_enu(nlat, nlon, lat, lon) for nlat, nlon in w.nodes]
       lane_off = _compute_lane_offset(w.one_way, w.lanes, w.highway_class)
