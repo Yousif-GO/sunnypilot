@@ -21,8 +21,10 @@ GPS_LATENCY = {'gpsLocation': 0.630, 'gpsLocationExternal': 0.095}  # s, empiric
 RESET_DISTANCE = 100.0  # m
 MAX_REJECTS = 5
 MAX_POS_STD = 50.0  # m
-MIN_BEARING_SPEED = 5.0  # m/s
-MAX_BEARING_ACCURACY = 10.0  # deg
+MIN_BEARING_SPEED = 2.0  # m/s (~7.2 km/h) so urban turn approaches keep fresh GPS heading
+HIGH_SPEED_BEARING_THRESHOLD = 5.0  # m/s
+MAX_BEARING_ACCURACY = 10.0  # deg (at >= 5.0 m/s)
+MAX_BEARING_ACCURACY_LOW_SPEED = 5.0  # deg (stricter filter for 2.0-5.0 m/s urban turns)
 GPS_TIMEOUT = 2.0  # s
 SEED_INTERVAL = 60.0  # s
 
@@ -88,7 +90,8 @@ class GpsFuser:
     then_lat, then_lon, then_heading = self._state_at(t - latency)
     moved = self._offset(self.lat, self.lon, then_lat, then_lon) if self.initialized else (0.0, 0.0)
     bearing = math.radians(gps.bearingDeg)
-    bearing_ok = gps.speed > MIN_BEARING_SPEED and 0 < gps.bearingAccuracyDeg < MAX_BEARING_ACCURACY
+    max_brg_acc = MAX_BEARING_ACCURACY if gps.speed >= HIGH_SPEED_BEARING_THRESHOLD else MAX_BEARING_ACCURACY_LOW_SPEED
+    bearing_ok = gps.speed > MIN_BEARING_SPEED and 0 < gps.bearingAccuracyDeg < max_brg_acc
     pos_r = accuracy ** 2
 
     innov = self._offset(gps.latitude, gps.longitude, then_lat, then_lon) if self.initialized else (math.inf, math.inf)
@@ -104,7 +107,7 @@ class GpsFuser:
       return
 
     s = self.pos_var + pos_r
-    if dist ** 2 > 9.0 * s and dist > 10.0:
+    if (dist ** 2 > 9.0 * s and dist > 10.0) or (self.pos_var < 4.0 and dist > 5.0 and dist ** 2 > 16.0 * s):
       self.rejects += 1
       return
     self.rejects = 0

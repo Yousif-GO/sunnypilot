@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+from pathlib import Path
+import json
+import math
 import sys
 import time
 import signal
@@ -17,6 +20,9 @@ from openpilot.common.swaglog import cloudlog
 from openpilot.common.hardware import COMMA_HARDWARE
 from openpilot.common.gpio import gpio_init, gpio_set
 from openpilot.common.hardware.comma.pins import GPIO
+from openpilot.system.ubloxd.ntrip_client import NtripRtcmClient, load_ntrip_config
+
+DEFAULT_GNSS_CONFIG_PATH = Path("/data/media/0/osm/gnss_config.json")
 
 UBLOX_TTY = "/dev/ttyHS0"
 
@@ -42,6 +48,63 @@ def add_ubx_checksum(msg: bytes) -> bytes:
     A = (A + b) % 256
     B = (B + A) % 256
   return msg + bytes([A, B])
+
+
+def load_gnss_config(path: Path = DEFAULT_GNSS_CONFIG_PATH) -> dict:
+  cfg = {"min_elev_deg": 10, "constellation": "gps_glo"}
+  p = Path(path)
+  if not p.exists():
+    return cfg
+  try:
+    raw = json.loads(p.read_text(encoding="utf-8"))
+  except Exception:
+    return cfg
+  if not isinstance(raw, dict):
+    return cfg
+  if "min_elev_deg" in raw:
+    try:
+      cfg["min_elev_deg"] = max(5, min(20, int(raw["min_elev_deg"])))
+    except (TypeError, ValueError):
+      pass
+  const = str(raw.get("constellation", "gps_glo")).strip().lower()
+  if const in ("gps_glo", "gps_bds", "default"):
+    cfg["constellation"] = "gps_glo" if const == "default" else const
+  return cfg
+
+
+def build_cfg_prt_uart1(baudrate: int = 460800, enable_rtcm3_in: bool = True) -> bytes:
+  in_proto = 0x0021 if enable_rtcm3_in else 0x0001
+  payload = struct.pack("<BBHIIHHHH", 1, 0, 0, 0x000008C0, int(baudrate), in_proto, 0x0001, 0, 0)
+  return add_ubx_checksum(b"\xb5\x62\x06\x00" + struct.pack("<H", len(payload)) + payload)
+
+
+def build_cfg_nav5(dyn_model: int = 4, fix_mode: int = 3, min_elev_deg: int = 10) -> bytes:
+  payload = struct.pack("<HBBiIb23s", 0x0007, int(dyn_model), int(fix_mode), 0, 0, int(min_elev_deg), b"\x00" * 23)
+  return add_ubx_checksum(b"\xb5\x62\x06\x24" + struct.pack("<H", len(payload)) + payload)
+
+
+def build_cfg_dgnss(mode: int = 3) -> bytes:
+  payload = struct.pack("<B3s", int(mode), b"\x00\x00\x00")
+  return add_ubx_checksum(b"\xb5\x62\x06\x70" + struct.pack("<H", len(payload)) + payload)
+
+
+def build_cfg_gnss(mode: str = "gps_glo") -> bytes | None:
+  m = str(mode).strip().lower()
+  if m in ("gps_glo", "default"):
+    return None
+  if m != "gps_bds":
+    raise ValueError(f"Unsupported GNSS constellation mode: {mode}")
+  # NEO-M8P-0 (HPG 1.40ROV, 28 tracking channels): GPS + BeiDou + QZSS (GLONASS off)
+  blocks = (
+    (0, 8, 16, 0, 0x01010001),
+    (3, 8, 16, 0, 0x01010001),
+    (5, 0,  3, 0, 0x01010001),
+    (6, 8, 14, 0, 0x01010000),
+  )
+  payload = bytearray(struct.pack("<BBBB", 0, 28, 28, len(blocks)))
+  for gid, res_ch, max_ch, res1, flags in blocks:
+    payload.extend(struct.pack("<BBBBI", gid, res_ch, max_ch, res1, flags))
+  return add_ubx_checksum(b"\xb5\x62\x06\x3e" + struct.pack("<H", len(payload)) + bytes(payload))
 
 def get_assistnow_messages() -> list[bytes]:
   params = Params()
@@ -109,9 +172,9 @@ class TTYPigeon:
         raise TimeoutError('No response from ublox')
       time.sleep(0.001)
 
-  def send_with_ack(self, dat: bytes, ack: bytes = UBLOX_ACK, nack: bytes = UBLOX_NACK) -> None:
+  def send_with_ack(self, dat: bytes, ack: bytes = UBLOX_ACK, nack: bytes = UBLOX_NACK) -> bool:
     self.send(dat)
-    self.wait_for_ack(ack, nack)
+    return self.wait_for_ack(ack, nack)
 
   def wait_for_backup_restore_status(self, timeout: float = 1.) -> int:
     dat = b''
@@ -216,14 +279,15 @@ def send_position(pigeon: TTYPigeon) -> None:
 
 
 def init_pigeon(pigeon: TTYPigeon) -> bool:
+  gnss_cfg = load_gnss_config()
   # try initializing a few times
   for _ in range(10):
     try:
 
-      # setup port config
+      # setup port config (enable UBX + RTCM3 input on UART1 for NEO-M8P hardware RTK)
       pigeon.send_with_ack(b"\xb5\x62\x06\x00\x14\x00\x03\xFF\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x01\x00\x00\x00\x00\x00\x1E\x7F")
       pigeon.send_with_ack(b"\xb5\x62\x06\x00\x14\x00\x00\xFF\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x19\x35")
-      pigeon.send_with_ack(b"\xb5\x62\x06\x00\x14\x00\x01\x00\x00\x00\xC0\x08\x00\x00\x00\x08\x07\x00\x01\x00\x01\x00\x00\x00\x00\x00\xF4\x80")
+      pigeon.send_with_ack(build_cfg_prt_uart1(460800, enable_rtcm3_in=True))
       pigeon.send_with_ack(b"\xb5\x62\x06\x00\x14\x00\x04\xFF\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x1D\x85")
       pigeon.send_with_ack(b"\xb5\x62\x06\x00\x00\x00\x06\x18")
       pigeon.send_with_ack(b"\xb5\x62\x06\x00\x01\x00\x01\x08\x22")
@@ -232,8 +296,21 @@ def init_pigeon(pigeon: TTYPigeon) -> bool:
       # UBX-CFG-RATE (0x06 0x08)
       pigeon.send_with_ack(b"\xB5\x62\x06\x08\x06\x00\x64\x00\x01\x00\x00\x00\x79\x10")
 
-      # UBX-CFG-NAV5 (0x06 0x24)
-      pigeon.send_with_ack(b"\xB5\x62\x06\x24\x24\x00\x07\x00\x04\x03\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x5C\xAB")
+      # UBX-CFG-NAV5 (0x06 0x24): automotive model + proper elevation mask (fixes minElev=0 multipath bug)
+      pigeon.send_with_ack(build_cfg_nav5(dyn_model=4, fix_mode=3, min_elev_deg=gnss_cfg["min_elev_deg"]))
+
+      # UBX-CFG-DGNSS (0x06 0x70): RTK Fixed with automatic Float/DGNSS/Standalone fallback on HPG
+      try:
+        if not pigeon.send_with_ack(build_cfg_dgnss(3)):
+          cloudlog.warning("CFG-DGNSS NACKed (receiver may not support HPG RTK)")
+      except TimeoutError:
+        cloudlog.warning("CFG-DGNSS timed out (ignoring on non-HPG receiver)")
+
+      # Optional UBX-CFG-GNSS constellation switch (e.g. gps_bds vs default gps_glo)
+      cfg_gnss = build_cfg_gnss(gnss_cfg["constellation"])
+      if cfg_gnss is not None:
+        pigeon.send_with_ack(cfg_gnss)
+        time.sleep(0.5)
 
       # UBX-CFG-ODO (0x06 0x1E)
       pigeon.send_with_ack(b"\xB5\x62\x06\x1E\x14\x00\x00\x00\x00\x00\x01\x03\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x3C\x37")
@@ -265,7 +342,7 @@ def init_pigeon(pigeon: TTYPigeon) -> bool:
       else:
         cloudlog.error(f"failed to restore almanac backup, status: {restore_status}")
 
-      cloudlog.warning("Pigeon GPS on!")
+      cloudlog.warning(f"Pigeon GPS on! (constellation={gnss_cfg['constellation']}, minElev={gnss_cfg['min_elev_deg']}deg, rtcm3_in=True)")
       break
     except TimeoutError:
       cloudlog.warning("Initialization failed, trying again!")
@@ -274,7 +351,11 @@ def init_pigeon(pigeon: TTYPigeon) -> bool:
     return False
   return True
 
+_active_ntrip_client: NtripRtcmClient | None = None
+
 def deinitialize_and_exit(pigeon: TTYPigeon | None):
+  if _active_ntrip_client is not None:
+    _active_ntrip_client.stop(timeout=1.0)
   if pigeon is not None:
     # controlled GNSS stop
     pigeon.send(b"\xB5\x62\x06\x04\x04\x00\x00\x00\x08\x00\x16\x74")
@@ -282,6 +363,20 @@ def deinitialize_and_exit(pigeon: TTYPigeon | None):
   # turn off power and exit cleanly
   set_power(False)
   sys.exit(0)
+
+def _load_initial_gps_pos() -> tuple[float, float, float] | None:
+  try:
+    pos_bytes = Params().get("LastGPSPosition")
+    if not pos_bytes:
+      return None
+    with log.Event.from_bytes(pos_bytes) as evt:
+      gps = evt.gpsLocationExternal
+      if math.isfinite(gps.latitude) and math.isfinite(gps.longitude) and (abs(gps.latitude) > 1e-4 or abs(gps.longitude) > 1e-4):
+        alt = float(gps.altitude) if math.isfinite(gps.altitude) else 0.0
+        return float(gps.latitude), float(gps.longitude), alt
+  except Exception:
+    pass
+  return None
 
 def init(pigeon: TTYPigeon) -> None:
   # register exit handler
@@ -304,6 +399,7 @@ def init(pigeon: TTYPigeon) -> None:
       cloudlog.exception("failed to send time and position to ublox")
 
 def run_receiving(duration: int = 0):
+  global _active_ntrip_client
   pm = messaging.PubMaster(['ubloxRaw'])
 
   pigeon = TTYPigeon()
@@ -311,53 +407,105 @@ def run_receiving(duration: int = 0):
 
   start_time = time.monotonic()
   last_almanac_save = time.monotonic()
-  assist_attempted = False
-  assist_messages = None
+  assist_lock = threading.Lock()
+  assist_pending: list[bytes] | None = None
+  cached_assist_messages: list[bytes] | None = None
+  net_online = True
+  net_state_seen = False
 
-  def download_assistnow() -> None:
-    nonlocal assist_messages
-    sm = messaging.SubMaster(['deviceState'])
-    while assist_messages is None:
-      sm.update(1000)
-      if system_time_valid() and sm['deviceState'].networkType != log.DeviceState.NetworkType.none:
+  ntrip_cfg = load_ntrip_config()
+  ntrip_client: NtripRtcmClient | None = None
+  if ntrip_cfg is not None:
+    ntrip_client = NtripRtcmClient(
+      ntrip_cfg,
+      initial_position=_load_initial_gps_pos(),
+      network_ready_fn=lambda: (not net_state_seen) or net_online,
+    )
+    _active_ntrip_client = ntrip_client
+    ntrip_client.start()
+
+  stop_bg = threading.Event()
+
+  def network_and_assist_worker() -> None:
+    nonlocal assist_pending, cached_assist_messages, net_online, net_state_seen
+    sm = messaging.SubMaster(['deviceState', 'gpsLocationExternal'])
+    last_assist_t = -math.inf
+    last_retry_t = -math.inf
+    while not stop_bg.is_set():
+      sm.update(500)
+      if sm.alive['deviceState']:
+        net_state_seen = True
+        net_online = sm['deviceState'].networkType != log.DeviceState.NetworkType.none
+      if ntrip_client is not None and sm.updated['gpsLocationExternal'] and sm.valid['gpsLocationExternal']:
+        gps = sm['gpsLocationExternal']
+        if gps.hasFix and math.isfinite(gps.latitude) and math.isfinite(gps.longitude):
+          ntrip_client.update_position(gps.latitude, gps.longitude, gps.altitude)
+
+      now_bg = time.monotonic()
+      need_assist = (cached_assist_messages is None) or ((now_bg - last_assist_t) >= 2 * 3600)
+      if need_assist and (now_bg - last_retry_t) >= 10.0:
+        if system_time_valid() and ((not net_state_seen) or net_online):
+          last_retry_t = now_bg
+          try:
+            msgs = get_assistnow_messages()
+            with assist_lock:
+              cached_assist_messages = msgs
+              assist_pending = list(msgs)
+            last_assist_t = now_bg
+          except Exception:
+            cloudlog.warning("failed to get AssistNow messages")
+
+  bg_thread = threading.Thread(target=network_and_assist_worker, daemon=True)
+  bg_thread.start()
+
+  try:
+    while (duration == 0) or (time.monotonic() - start_time < duration):
+      msgs_to_send = None
+      with assist_lock:
+        if assist_pending is not None:
+          msgs_to_send = assist_pending
+          assist_pending = None
+      if msgs_to_send is not None:
         try:
-          assist_messages = get_assistnow_messages()
+          for msg in msgs_to_send:
+            pigeon.send_with_ack(msg, ack=UBLOX_ASSIST_ACK)
+          send_time(pigeon)
+          cloudlog.warning("AssistNow messages sent")
         except Exception:
-          cloudlog.warning("failed to get AssistNow messages")
-      time.sleep(10.)
-  threading.Thread(target=download_assistnow, daemon=True).start()
+          cloudlog.warning("failed to send AssistNow messages")
 
-  while (duration == 0) or (time.monotonic() - start_time < duration):
-    if assist_messages is not None and not assist_attempted:
-      assist_attempted = True
-      try:
-        for msg in assist_messages:
-          pigeon.send_with_ack(msg, ack=UBLOX_ASSIST_ACK)
-        send_time(pigeon)
-        cloudlog.warning("AssistNow messages sent")
-      except Exception:
-        cloudlog.warning("failed to send AssistNow messages")
+      if ntrip_client is not None:
+        for rtcm_frame in ntrip_client.pop_frames(4):
+          pigeon.send(rtcm_frame)
 
-    dat = pigeon.receive()
-    if len(dat) > 0:
-      if dat[0] == 0x00:
-        cloudlog.warning("received invalid data from ublox, re-initing!")
-        init(pigeon)
-        assist_attempted = False
-        continue
+      dat = pigeon.receive()
+      if len(dat) > 0:
+        if dat[0] == 0x00:
+          cloudlog.warning("received invalid data from ublox, re-initing!")
+          init(pigeon)
+          with assist_lock:
+            if cached_assist_messages is not None:
+              assist_pending = list(cached_assist_messages)
+          continue
 
-      # send out to socket
-      msg = messaging.new_message('ubloxRaw', len(dat), valid=True)
-      msg.ubloxRaw = dat[:]
-      pm.send('ubloxRaw', msg)
+        # send out to socket
+        msg = messaging.new_message('ubloxRaw', len(dat), valid=True)
+        msg.ubloxRaw = dat[:]
+        pm.send('ubloxRaw', msg)
 
-      # save almanac every 5 minutes
-      if (time.monotonic() - last_almanac_save) > 60*5:
-        save_almanac(pigeon)
-        last_almanac_save = time.monotonic()
-    else:
-      # prevent locking up a CPU core if ublox disconnects
-      time.sleep(0.001)
+        # save almanac every 5 minutes
+        if (time.monotonic() - last_almanac_save) > 60*5:
+          save_almanac(pigeon)
+          last_almanac_save = time.monotonic()
+      else:
+        # prevent locking up a CPU core if ublox disconnects
+        time.sleep(0.001)
+  finally:
+    stop_bg.set()
+    if ntrip_client is not None:
+      ntrip_client.stop(timeout=1.5)
+      if _active_ntrip_client is ntrip_client:
+        _active_ntrip_client = None
 
 
 def main():

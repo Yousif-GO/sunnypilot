@@ -14,11 +14,11 @@ LAT0, LON0 = 39.0, -77.0
 LATENCY = GPS_LATENCY['gpsLocation']
 
 
-def fix(north, east, speed=30.0, bearing=90.0, h_acc=0.0, v_acc=1.5):
+def fix(north, east, speed=30.0, bearing=90.0, h_acc=0.0, v_acc=1.5, brg_acc=0.5):
   return SimpleNamespace(latitude=LAT0 + math.degrees(north / EARTH_RADIUS),
                          longitude=LON0 + math.degrees(east / (EARTH_RADIUS * math.cos(math.radians(LAT0)))),
                          speed=speed, bearingDeg=bearing, horizontalAccuracy=h_acc, verticalAccuracy=v_acc,
-                         speedAccuracy=0.3, bearingAccuracyDeg=0.5, hasFix=True)
+                         speedAccuracy=0.3, bearingAccuracyDeg=brg_acc, hasFix=True)
 
 
 def position(f: GpsFuser) -> tuple[float, float]:
@@ -70,4 +70,35 @@ class TestGpsFuser(OpenpilotTestCase):
     self.drive(f, 120, start=t, gps=lambda _, e: SimpleNamespace(hasFix=False, horizontalAccuracy=0.0, verticalAccuracy=0.0,
                                                                   speedAccuracy=0.0, latitude=0.0, longitude=0.0))
     self.assertFalse(f.valid)
+
+  def test_urban_low_speed_bearing_filter(self):
+    f = GpsFuser()
+    t = self.drive(f, 20, speed=10.0)
+    self.assertAlmostEqual(math.degrees(f.heading), 90.0, delta=1.0)
+
+    # Noisy low-speed bearing (brg_acc=8.0 >= 5.0 deg) at 3.0 m/s must be rejected
+    self.drive(f, 5, speed=3.0, start=t,
+               gps=lambda _, e: fix(0.0, 200.0 + e, speed=3.0, bearing=180.0, h_acc=0.9, brg_acc=8.0))
+    self.assertAlmostEqual(math.degrees(f.heading), 90.0, delta=1.5)
+
+    # Accurate low-speed bearing (brg_acc=2.0 < 5.0 deg) at 3.0 m/s updates urban turn heading!
+    t2 = t + 5.0
+    self.drive(f, 5, speed=3.0, start=t2,
+               gps=lambda tt, _: fix(0.0, 215.0 + 3.0 * (tt - t2), speed=3.0, bearing=180.0, h_acc=0.9, brg_acc=2.0))
+    self.assertGreater(math.degrees(f.heading), 130.0)
+
+  def test_converged_multipath_rejection_and_rtk_precision_snap(self):
+    f = GpsFuser()
+    t = self.drive(f, 20, speed=10.0, gps=lambda _, e: fix(0.0, e, speed=10.0, h_acc=0.9))
+    self.assertLess(f.pos_var, 4.0)
+
+    # Single 6.5 m urban multipath jump must be rejected when converged
+    f.predict(t + 0.1, 10.0, 0.0)
+    f.update_gps(t + 0.1, fix(6.5, 10.0 * (t + 0.1 - LATENCY), speed=10.0, h_acc=0.9), LATENCY)
+    self.assertAlmostEqual(position(f)[0], 0.0, delta=1.5)
+
+    # RTK Fixed precision epoch (h_acc=0.02 m) tightens pos_var below 0.05 m std
+    f.predict(t + 0.2, 10.0, 0.0)
+    f.update_gps(t + 0.2, fix(0.4, 10.0 * (t + 0.2 - LATENCY), speed=10.0, h_acc=0.02), LATENCY)
+    self.assertLess(math.sqrt(f.pos_var), 0.05)
 
