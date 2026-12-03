@@ -43,20 +43,20 @@ def make_obs(**overrides) -> TurnConfirmObservation:
 
 
 def double_blink_confirm(ctrl: TurnConfirmController, side: TurnSide, v_ego: float = 2.8,
-                         on1_ticks: int = 20, gap_ticks: int = 40):
-  """Simulate 1st blinker ON -> brief OFF gap (<= 1.5s) -> 2nd same-side blinker ON."""
+                         on1_ticks: int = 25, gap_ticks: int = 30, osm_turn: OsmTurnGeometry | None = None):
+  """Simulate 1st blinker ON (>=0.20s) -> brief OFF gap (<= 0.85s) -> 2nd same-side blinker ON."""
   rb = side == TurnSide.RIGHT
   lb = side == TurnSide.LEFT
   for _ in range(on1_ticks):
-    cmd = ctrl.step(make_obs(v_ego=v_ego, right_blinker=rb, left_blinker=lb))
+    cmd = ctrl.step(make_obs(v_ego=v_ego, right_blinker=rb, left_blinker=lb, osm_turn=osm_turn))
     assert cmd.phase == TurnConfirmPhase.INTENT_ARMED
     assert cmd.override_active is False
     assert cmd.hold_blinker_lat is True
   for _ in range(gap_ticks):
-    cmd = ctrl.step(make_obs(v_ego=v_ego, right_blinker=False, left_blinker=False))
+    cmd = ctrl.step(make_obs(v_ego=v_ego, right_blinker=False, left_blinker=False, osm_turn=osm_turn))
     assert cmd.phase == TurnConfirmPhase.REFLICK_GAP
     assert cmd.override_active is False
-  return ctrl.step(make_obs(v_ego=v_ego, right_blinker=rb, left_blinker=lb))
+  return ctrl.step(make_obs(v_ego=v_ego, right_blinker=rb, left_blinker=lb, osm_turn=osm_turn))
 
 
 class TestTurnConfirmController(unittest.TestCase):
@@ -87,7 +87,7 @@ class TestTurnConfirmController(unittest.TestCase):
     self.assertFalse(cmd.override_active)
 
     # Opposite side during REFLICK_GAP re-arms new side, never confirms old side
-    for _ in range(10):
+    for _ in range(25):
       ctrl.step(make_obs(right_blinker=True))
     for _ in range(20):
       ctrl.step(make_obs())
@@ -186,11 +186,11 @@ class TestTurnConfirmController(unittest.TestCase):
       self.assertEqual(cmd.phase, TurnConfirmPhase.TURN_HOLD_STOP)
       self.assertAlmostEqual(cmd.desired_curvature, 0.0)
 
-    # Driver releases brake and rolls (v = 1.5 m/s) -> enters STEP_ON (3m lead-in then left arc)
+    # Driver releases brake and rolls (v = 1.5 m/s) -> enters STEP_ON (4.5m lead-in then left arc)
     cmd_roll = ctrl.step(make_obs(v_ego=1.5, left_blinker=True))
     self.assertEqual(cmd_roll.phase, TurnConfirmPhase.STEP_ON)
     self.assertEqual(cmd_roll.step_index, 1)
-    for _ in range(250):  # roll > 3.0m lead-in -> arcs left smoothly
+    for _ in range(350):  # roll > 4.5m lead-in -> arcs left smoothly
       cmd_roll = ctrl.step(make_obs(v_ego=1.5, left_blinker=True))
     self.assertLess(cmd_roll.desired_curvature, 0.0)
 
@@ -305,13 +305,10 @@ class TestTurnConfirmController(unittest.TestCase):
     self.assertAlmostEqual(max_cmd, ctrl.cfg.kappa_right, places=3)
 
   def test_vision_guided_early_unwind_50_to_75_deg_and_25kph_lat_accel_cap(self):
-    # Reproduces 00000256--2: blink+pull at 22.8 km/h (6.33 m/s) arms & confirms with <= 2.6 m/s^2 cap,
+    # Reproduces 00000256--2: double-blink at 22.8 km/h (6.33 m/s) arms & confirms with <= 2.6 m/s^2 cap,
     # then once yaw passes 50 deg and modelV2 drops to +0.048, controller actively unwinds before 70 deg!
     ctrl = TurnConfirmController()
-    for _ in range(20):
-      cmd = ctrl.step(make_obs(v_ego=6.33, right_blinker=True, stalk_confirm=False))
-      self.assertEqual(cmd.phase, TurnConfirmPhase.INTENT_ARMED)
-    cmd = ctrl.step(make_obs(v_ego=6.33, right_blinker=True, stalk_confirm=True))
+    cmd = double_blink_confirm(ctrl, TurnSide.RIGHT, v_ego=6.33)
     self.assertEqual(cmd.phase, TurnConfirmPhase.STEP_ON)
     # Ramp at 22.8 km/h -> curvature capped by 2.6 / 6.33^2 ~= 0.0649 (never jumps to 0.095 at 23 km/h)
     for _ in range(100):
@@ -420,16 +417,16 @@ class TestTurnConfirmController(unittest.TestCase):
 
     # Reset then perform 2x left blinker confirm -> STEP_ON LEFT integrates negative IMU yaw
     ext.turn_confirm.reset()
-    for _ in range(10):
+    for _ in range(25):
       ext.update_turn_confirm(FakeSM(True, True, cs(lb=True), mv), 0.01, True, 0.0, pose_left)
-    for _ in range(10):
+    for _ in range(15):
       ext.update_turn_confirm(FakeSM(True, True, cs(lb=False), mv), 0.01, True, 0.0, pose_left)
     cmd_live = ext.update_turn_confirm(FakeSM(True, True, cs(lb=True), mv), 0.01, True, 0.0, pose_left)
     self.assertEqual(cmd_live.phase, TurnConfirmPhase.STEP_ON)
     self.assertEqual(cmd_live.side, TurnSide.LEFT)
     self.assertGreater(cmd_live.total_yaw_deg, 0.15)
-    # After 3m unmapped lead-in, curvature steers left (< 0)
-    for _ in range(130):
+    # After 4.5m unmapped lead-in, curvature steers left (< 0)
+    for _ in range(200):
       cmd_live = ext.update_turn_confirm(FakeSM(True, True, cs(lb=True), mv), 0.01, True, 0.0, pose_left)
     self.assertLess(cmd_live.desired_curvature, 0.0)
 
@@ -452,8 +449,9 @@ class TestTurnConfirmController(unittest.TestCase):
     self.assertFalse(is_tesla_stalk_flash_pull(bytes.fromhex("aaf58304")))
 
   def test_stalk_pull_confirms_right_and_left_without_blinker_turning_off(self):
+    # When opt-in allow_stalk_confirm=True is enabled, stalk pull confirms without blinker turning off
     for side in (TurnSide.RIGHT, TurnSide.LEFT):
-      ctrl = TurnConfirmController()
+      ctrl = TurnConfirmController(TurnConfirmConfig(allow_stalk_confirm=True))
       rb = side == TurnSide.RIGHT
       lb = side == TurnSide.LEFT
       # Blinker stays continuously ON for 0.20 s -> stays in INTENT_ARMED
@@ -469,15 +467,15 @@ class TestTurnConfirmController(unittest.TestCase):
       if side == TurnSide.RIGHT:
         self.assertTrue(cmd.override_active)
       else:
-        # Unmapped left turn starts with 3m straight lead-in, then activates left curvature override
+        # Unmapped left turn starts with 4.5m straight lead-in, then activates left curvature override
         self.assertEqual(cmd.reason, "lead_in_l")
-        for _ in range(100):
+        for _ in range(150):
           cmd = ctrl.step(make_obs(v_ego=3.5, right_blinker=rb, left_blinker=lb))
         self.assertTrue(cmd.override_active)
         self.assertLess(cmd.desired_curvature, 0.0)
 
   def test_stalk_pull_at_standstill_enters_hold_stop_then_turns_when_rolling(self):
-    ctrl = TurnConfirmController()
+    ctrl = TurnConfirmController(TurnConfirmConfig(allow_stalk_confirm=True))
     for _ in range(20):
       cmd = ctrl.step(make_obs(v_ego=0.0, right_blinker=True, stalk_confirm=False))
       self.assertEqual(cmd.phase, TurnConfirmPhase.INTENT_ARMED)
@@ -491,14 +489,14 @@ class TestTurnConfirmController(unittest.TestCase):
 
   def test_accidental_stalk_pull_during_initial_blinker_flick_rejected(self):
     # Reproduces 0000022a--18 / 00000238--11 pattern: stalk pulled 0.1s BEFORE/DURING blinker ON
-    ctrl = TurnConfirmController()
+    ctrl = TurnConfirmController(TurnConfirmConfig(allow_stalk_confirm=True))
     for _ in range(10):
       ctrl.step(make_obs(v_ego=4.0, right_blinker=False, stalk_confirm=True))
     for _ in range(10):
       cmd = ctrl.step(make_obs(v_ego=4.0, right_blinker=True, stalk_confirm=True))
       self.assertEqual(cmd.phase, TurnConfirmPhase.INTENT_ARMED)
     # Also reject a fresh rising edge within < 0.15 s of arming
-    ctrl2 = TurnConfirmController()
+    ctrl2 = TurnConfirmController(TurnConfirmConfig(allow_stalk_confirm=True))
     for _ in range(5):  # 0.05 s < 0.15 s
       ctrl2.step(make_obs(v_ego=4.0, right_blinker=True, stalk_confirm=False))
     cmd_early = ctrl2.step(make_obs(v_ego=4.0, right_blinker=True, stalk_confirm=True))
@@ -506,7 +504,7 @@ class TestTurnConfirmController(unittest.TestCase):
 
   def test_stalk_pull_ignored_at_high_speed_or_blindspot_or_mid_turn(self):
     # High speed (> 25 km/h) -> never confirms
-    ctrl = TurnConfirmController()
+    ctrl = TurnConfirmController(TurnConfirmConfig(allow_stalk_confirm=True))
     for _ in range(25):
       cmd = ctrl.step(make_obs(v_ego=7.5, right_blinker=True, stalk_confirm=False))
       self.assertEqual(cmd.phase, TurnConfirmPhase.IDLE)
@@ -514,7 +512,7 @@ class TestTurnConfirmController(unittest.TestCase):
     self.assertEqual(cmd_hi.phase, TurnConfirmPhase.IDLE)
 
     # Extra pull mid-turn does NOT reset yaw or bypass +/-95 deg cap
-    ctrl2 = TurnConfirmController()
+    ctrl2 = TurnConfirmController(TurnConfirmConfig(allow_stalk_confirm=True))
     for _ in range(20):
       ctrl2.step(make_obs(v_ego=3.0, right_blinker=True, stalk_confirm=False))
     ctrl2.step(make_obs(v_ego=3.0, right_blinker=True, stalk_confirm=True))
@@ -533,9 +531,7 @@ class TestTurnConfirmController(unittest.TestCase):
       exit_lane_offset_m=1.75, one_way=False, highway_class="residential", way_id=589419797,
     )
     ctrl = TurnConfirmController()
-    for _ in range(20):
-      ctrl.step(make_obs(v_ego=4.0, right_blinker=True, osm_turn=geom))
-    cmd = ctrl.step(make_obs(v_ego=4.0, right_blinker=True, stalk_confirm=True, osm_turn=geom))
+    cmd = double_blink_confirm(ctrl, TurnSide.RIGHT, v_ego=4.0, osm_turn=geom)
     self.assertEqual(cmd.phase, TurnConfirmPhase.STEP_ON)
     # Must stay straight on modelV2 during lead-in (zero early curb-cutting at fwd=0m!)
     self.assertEqual(cmd.reason, "osm_approach_r")
@@ -553,7 +549,7 @@ class TestTurnConfirmController(unittest.TestCase):
       x += v * math.cos(psi) * 0.01
       y += v * math.sin(psi) * 0.01
       x_gps = x + lever_m * math.cos(psi)
-      if 3.0 <= x_gps <= 5.5 and abs(y) < 0.2:
+      if 1.0 <= x_gps <= 3.5 and abs(y) < 0.25:
         approached_straight = True
       cmd = ctrl.step(make_obs(
         v_ego=v, yaw_rate_rad_s=v * curv, current_curvature=curv,
@@ -577,9 +573,7 @@ class TestTurnConfirmController(unittest.TestCase):
       exit_lane_offset_m=1.75, one_way=False, highway_class="residential", way_id=261847653,
     )
     ctrl = TurnConfirmController()
-    for _ in range(20):
-      ctrl.step(make_obs(v_ego=3.0, left_blinker=True, osm_turn=geom))
-    cmd = ctrl.step(make_obs(v_ego=3.0, left_blinker=True, stalk_confirm=True, osm_turn=geom))
+    cmd = double_blink_confirm(ctrl, TurnSide.LEFT, v_ego=3.0, osm_turn=geom)
     self.assertEqual(cmd.phase, TurnConfirmPhase.STEP_ON)
     self.assertEqual(cmd.reason, "osm_approach_l")
 
@@ -664,9 +658,7 @@ class TestTurnConfirmController(unittest.TestCase):
         exit_lane_offset_m=1.75, one_way=False, highway_class="residential", way_id=334938207,
       )
       lb, rb = (side == TurnSide.LEFT), (side == TurnSide.RIGHT)
-      for _ in range(20):
-        ctrl.step(make_obs(v_ego=v_ego, left_blinker=lb, right_blinker=rb, osm_turn=geom))
-      ctrl.step(make_obs(v_ego=v_ego, left_blinker=lb, right_blinker=rb, stalk_confirm=True, osm_turn=geom))
+      double_blink_confirm(ctrl, side, v_ego=v_ego, osm_turn=geom)
 
       x = y = psi = cur_k = peak_k = 0.0
       k_at_75 = k_at_80 = None
@@ -713,9 +705,7 @@ class TestTurnConfirmController(unittest.TestCase):
       junction_fwd_m=48.1, junction_right_m=1.9, exit_heading_deg=90.0,
       exit_lane_offset_m=1.75, one_way=False, highway_class="tertiary", way_id=1390428917,
     )
-    for _ in range(20):
-      ctrl.step(make_obs(v_ego=v_ego, right_blinker=True, osm_turn=g0))
-    cmd = ctrl.step(make_obs(v_ego=v_ego, right_blinker=True, stalk_confirm=True, osm_turn=g0))
+    cmd = double_blink_confirm(ctrl, TurnSide.RIGHT, v_ego=v_ego, osm_turn=g0)
     self.assertEqual(cmd.phase, TurnConfirmPhase.STEP_ON)
     self.assertEqual(cmd.reason, "osm_approach_r")
     self.assertFalse(ctrl.turn_arc_started)
@@ -738,6 +728,75 @@ class TestTurnConfirmController(unittest.TestCase):
         self.assertGreaterEqual(cmd.desired_curvature, -0.0041)
     # Still safely approaching or just entering the real corner mouth (never blindly turned at x=5m)
     self.assertEqual(cmd.phase, TurnConfirmPhase.STEP_ON)
+
+  def test_default_config_blocks_accidental_stalk_flash_confirm(self):
+    # Reproduces 00000264--3 @ 1091.41s: single 100ms 0x311 highBeam/stalk-flex pulse while
+    # left blinker is on must NEVER trigger STEP_ON under default double-blinker-only config.
+    ctrl = TurnConfirmController()
+    for _ in range(30):
+      cmd = ctrl.step(make_obs(v_ego=2.5, left_blinker=True, stalk_confirm=False))
+      self.assertEqual(cmd.phase, TurnConfirmPhase.INTENT_ARMED)
+    for _ in range(10):  # 100ms stalk/highBeam blip
+      cmd = ctrl.step(make_obs(v_ego=2.5, left_blinker=True, stalk_confirm=True))
+      self.assertEqual(cmd.phase, TurnConfirmPhase.INTENT_ARMED)
+    cmd = ctrl.step(make_obs(v_ego=2.5, left_blinker=True, stalk_confirm=False))
+    self.assertEqual(cmd.phase, TurnConfirmPhase.INTENT_ARMED)
+
+  def test_intent_armed_clamps_modelv2_tjunction_hijack(self):
+    # Reproduces 00000264--3 (+230 deg LEFT @ 1094s) & 00000264--4 (-304 deg RIGHT @ 1152s):
+    # unconfirmed single blinker at a T-junction must NEVER allow modelV2 to initiate a turn!
+    for side, mv_hijack in [(TurnSide.LEFT, -0.156), (TurnSide.RIGHT, +0.133)]:
+      ctrl = TurnConfirmController()
+      lb, rb = (side == TurnSide.LEFT), (side == TurnSide.RIGHT)
+      # Crawl up to T-junction without confirming; modelV2 screams full-lock turn
+      for _ in range(50):
+        cmd = ctrl.step(make_obs(v_ego=1.2, left_blinker=lb, right_blinker=rb, model_curvature=mv_hijack))
+        self.assertEqual(cmd.phase, TurnConfirmPhase.INTENT_ARMED)
+        self.assertTrue(cmd.override_active)
+        self.assertAlmostEqual(cmd.desired_curvature, 0.0, places=5)
+      # Moderate unconfirmed curve at 12 km/h is still capped to <= 0.012 1/m (~26 deg)
+      cmd_mod = ctrl.step(make_obs(v_ego=3.5, left_blinker=lb, right_blinker=rb, model_curvature=-0.028))
+      self.assertEqual(cmd_mod.phase, TurnConfirmPhase.INTENT_ARMED)
+      self.assertLessEqual(abs(cmd_mod.desired_curvature), 0.0121)
+
+  def test_osm_left_turn_box_pivot_never_enters_oncoming_lane(self):
+    # Verifies Box-Pivot (R_left=7.4m, margin=0.8m) keeps entire car on the LEGAL right side
+    # of the cross-street centerline (x_gps > junction_fwd_m + 0.4m) already at y_gps = -3.5m!
+    for fwd in (6.5, 10.0, 12.0, 15.0):
+      ctrl = TurnConfirmController()
+      L = ctrl.cfg.osm_gps_to_rear_axle_m
+      geom = OsmTurnGeometry(
+        junction_fwd_m=fwd, junction_right_m=-1.75, exit_heading_deg=-90.0,
+        exit_lane_offset_m=1.75, one_way=False, highway_class="residential", way_id=261847653,
+      )
+      v = 3.33  # 12 km/h
+      double_blink_confirm(ctrl, TurnSide.LEFT, v_ego=v, osm_turn=geom)
+      x_r, y_r, psi, cur_k = -L, 0.0, 0.0, 0.0
+      x_at_mouth = None
+      for _ in range(2000):
+        rem = -1 * (-90.0 - math.degrees(psi))
+        mv = -1 * max(0.0, (rem / 25.0) * 0.04) if rem < 25.0 else 0.0
+        cmd = ctrl.step(make_obs(
+          v_ego=v, yaw_rate_rad_s=v * cur_k * 1.14, current_curvature=cur_k,
+          left_blinker=True, model_curvature=mv, lane_prob_max=0.6 if rem < 10.0 else 0.2,
+          pos_ystd10=0.08 if rem < 10.0 else 0.5, osm_turn=geom,
+        ))
+        if cmd.phase == TurnConfirmPhase.LOCKED:
+          break
+        cur_k += (0.01 / 0.30) * (cmd.desired_curvature - cur_k)
+        pm = psi + 0.5 * (v * cur_k * 1.14) * 0.01
+        x_r += v * math.cos(pm) * 0.01
+        y_r += v * math.sin(pm) * 0.01
+        psi += (v * cur_k * 1.14) * 0.01
+        x_g, y_g = x_r + L * math.cos(psi), y_r + L * math.sin(psi)
+        if x_at_mouth is None and y_g <= -3.5:
+          x_at_mouth = x_g
+      self.assertEqual(cmd.phase, TurnConfirmPhase.LOCKED)
+      self.assertIsNotNone(x_at_mouth)
+      # Must ALREADY be well past the centerline on the legal right side at the cross-street mouth!
+      self.assertGreater(x_at_mouth, fwd + 0.4, f"fwd={fwd}: cut into oncoming at y=-3.5m ({x_at_mouth:.2f}m)")
+      x_end = x_r + L * math.cos(psi)
+      self.assertAlmostEqual(x_end, fwd + 1.75, delta=0.6)
 
 
 if __name__ == "__main__":

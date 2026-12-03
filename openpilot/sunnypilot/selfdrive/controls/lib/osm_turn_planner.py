@@ -265,7 +265,7 @@ class OsmTurnPlanner:
     *,
     min_fwd_m: float = -2.5,
     max_fwd_m: float = 65.0,
-    max_lat_m: float = 11.0,
+    max_lat_m: float = 7.5,
     min_turn_deg: float = 40.0,
     max_turn_deg: float = 140.0,
   ) -> OsmTurnGeometry | None:
@@ -344,9 +344,10 @@ class OsmTurnPlanner:
           if not (min_turn_deg <= signed_ang <= max_turn_deg):
             continue
 
-          # Score prioritizes the nearest upcoming junction cleanly ahead of the vehicle
+          # Score prioritizes the nearest upcoming junction aligned with the actual approach road
           fwd_pen = max(0.0, nx) + (3.0 * abs(nx) if nx < 0.0 else 0.0)
-          score = fwd_pen + 1.5 * abs(ny) + 0.03 * abs(signed_ang - 90.0)
+          lat_ref = approach_lat_err if best_approach_dist <= 8.0 else 0.0
+          score = fwd_pen + 1.8 * abs(ny - lat_ref) + 0.03 * abs(signed_ang - 90.0)
           if score < best_score:
             best_score = score
             lane_off = _compute_lane_offset(w.one_way, w.lanes, w.highway_class)

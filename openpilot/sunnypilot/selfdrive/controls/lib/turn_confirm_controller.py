@@ -53,10 +53,10 @@ class TurnConfirmConfig:
   enabled: bool = True
   allow_left_turns: bool = True
 
-  # Fallback geometry (used only when no offline OSM junction exists within 36m)
+  # Fallback geometry (used only when no offline OSM junction exists within 65m)
   kappa_right: float = 0.090         # 1/m (~196 deg right wheel)
   kappa_left: float = 0.085          # 1/m (~185 deg left wheel, magnitude)
-  fallback_left_lead_in_m: float = 3.0  # clear stop line before arcing left on unmapped streets
+  fallback_left_lead_in_m: float = 4.5  # clear stop line & near lane before arcing left on unmapped streets
   max_lat_accel_ms2: float = 2.6     # 0.265 g lateral accel cap (gentle entry at 20-25 km/h)
   max_off_kappa: float = 0.035       # 1/m (~75 deg) upper curvature clamp during exit blend
   max_total_yaw_deg: float = 95.0    # fallback HARD CAP on cumulative yaw
@@ -68,22 +68,29 @@ class TurnConfirmConfig:
   max_curv_slew_rate: float = 0.085  # 1/m/s (~185 deg/s) smooth slew cap without EPAS spikes
 
   # OSM SD-Map Geometric Path + 100 Hz Pure-Pursuit parameters
+  # Asymmetric right-hand-traffic geometry:
+  #   - RIGHT (near-side corner): wide swept Muscat radius (11.0m) + responsive 3.4m margin
+  #   - LEFT  (far-side box pivot): stay straight deep into intersection box, pivot R=7.4m so car
+  #     never cuts diagonally across the wrong-way oncoming lane at the cross-street mouth.
   osm_gps_to_rear_axle_m: float = 1.85  # comma four windshield GNSS antenna sits ~1.85m ahead of rear axle
-  osm_right_radius_m: float = 10.5   # matches Muscat residential corner mouths with lever-arm offset
-  osm_left_radius_m: float = 11.5    # clean left-turn sweep around intersection center into far-side right lane
+  osm_right_radius_m: float = 11.0   # responsive swept right corner matching Muscat residential mouths
+  osm_left_radius_m: float = 7.4     # box-pivot left turn clearing oncoming lane before entering cross street
   osm_min_setback_m: float = 4.5     # min Bezier corner setback if driver confirms close to apex
-  osm_max_kappa: float = 0.112       # 1/m (~243 deg wheel) smooth wide-approach ceiling with unwind headroom
+  osm_max_kappa: float = 0.112       # 1/m (~243 deg wheel) smooth wide-approach right-turn ceiling
+  osm_left_max_kappa: float = 0.145  # 1/m (~315 deg wheel) crisp box-pivot left-turn ceiling
   osm_tight_max_kappa: float = 0.145 # 1/m (~315 deg wheel) tight stop-line confirm ceiling (x_apex < 10.5m)
   osm_max_lead_in_m: float = 58.0    # max straight approach distance before corner (supports early confirms)
-  osm_lead_in_margin_m: float = 2.3  # base margin before Bezier P0 (+0.35*v lag compensation)
-  osm_lead_in_time_s: float = 0.35
+  osm_right_lead_in_margin_m: float = 3.4  # responsive right-turn corner-mouth trigger (+0.45*v)
+  osm_right_lead_in_time_s: float = 0.45
+  osm_left_lead_in_margin_m: float = 0.8   # strict box-entry margin preventing early oncoming-lane cut (+0.20*v)
+  osm_left_lead_in_time_s: float = 0.20
   osm_approach_max_opp_curv: float = 0.004  # prevent modelV2 from drifting away from upcoming corner
-  pp_min_lookahead_m: float = 3.5    # Pure-Pursuit minimum lookahead (m) for wide approaches
-  pp_tight_lookahead_m: float = 3.2  # Pure-Pursuit minimum lookahead (m) for tight stop-line confirms
+  pp_min_lookahead_m: float = 3.5    # Pure-Pursuit minimum lookahead (m) for wide right approaches
+  pp_tight_lookahead_m: float = 3.2  # Pure-Pursuit minimum lookahead (m) for left box-pivot & tight confirms
   pp_max_lookahead_m: float = 6.0    # Pure-Pursuit maximum lookahead (m)
   pp_lookahead_gain_s: float = 0.25  # speed-proportional lookahead (s)
-  osm_entry_slew_rate: float = 0.12  # 1/m/s (~260 deg/s) crisp yet smooth Bezier entry
-  osm_tight_entry_slew_rate: float = 0.15  # 1/m/s (~325 deg/s) responsive stop-line turn-in
+  osm_entry_slew_rate: float = 0.16  # 1/m/s (~345 deg/s) crisp right-turn initiation right at corner mouth
+  osm_tight_entry_slew_rate: float = 0.17  # 1/m/s (~368 deg/s) crisp left box-pivot & stop-line initiation
   osm_unwind_slew_rate: float = 0.14 # 1/m/s (~300 deg/s) smooth natural unwind out of corners
   osm_exit_taper_start_deg: float = 26.0  # heading-proportional unwind ceiling below 26 deg remaining
   osm_exit_taper_power: float = 1.05
@@ -100,11 +107,18 @@ class TurnConfirmConfig:
   curb_guard_engage_m: float = 2.30   # inner curb distance at x=5m below which curvature is bounded
   curb_guard_margin_m: float = 1.20   # Tesla Model Y half-width (0.96m) + 0.24m safety buffer
 
-  # Confirmation timing (0x311 UI_warning stalk pull-back OR fallback OFF -> ON -> OFF -> ON)
-  min_first_blink_s: float = 0.05
+  # Confirmation timing (explicit double-blinker OFF->ON->OFF->ON; stalk-flash disabled by default
+  # to eliminate accidental 100ms highBeam/stalk-flex triggers when pressing left blinker down)
+  allow_stalk_confirm: bool = False
+  min_first_blink_s: float = 0.20
   min_stalk_confirm_arm_s: float = 0.15
-  reflick_window_s: float = 1.50
+  reflick_window_s: float = 0.85
   hazards_debounce_s: float = 0.25
+
+  # Unconfirmed INTENT_ARMED straight-keep shield (blocks modelV2 autonomous T-junction hijacks)
+  armed_max_curv: float = 0.012          # ~26 deg max straight lane-keep while waiting for confirmation
+  armed_crawl_max_curv: float = 0.006    # ~13 deg max below 7 km/h approaching stop lines
+  armed_model_hijack_curv: float = 0.035 # if modelV2 commands >75 deg unconfirmed, hold 0.0 straight
 
   # Speed & geometry gates
   v_init_max_ms: float = 6.95        # 25.0 km/h max speed to arm/confirm a turn
@@ -596,13 +610,34 @@ class TurnConfirmController:
       prev_x, prev_y, prev_d = cx, cy, cur_d
     return pts[-1]
 
+  def _armed_straight_cmd(self, obs: TurnConfirmObservation, model_curv: float, reason: str) -> TurnConfirmCommand:
+    """Formal safety shield for unconfirmed INTENT_ARMED: hold gentle straight lane-keep only.
+
+    Prevents modelV2 from autonomously initiating a T-junction turn (+230 deg / -304 deg)
+    while only a single blinker is on without explicit double-blinker confirmation.
+    """
+    cfg = self.cfg
+    if abs(model_curv) > cfg.armed_model_hijack_curv:
+      clamped = 0.0
+    else:
+      cap = cfg.armed_crawl_max_curv if obs.v_ego < 2.0 else cfg.armed_max_curv
+      clamped = _clamp(model_curv, -cap, cap)
+    return self._cmd(
+      obs,
+      override_active=abs(clamped - model_curv) > 1e-5,
+      hold_blinker_lat=True,
+      desired_curvature=clamped,
+      reason=reason,
+    )
+
   def _osm_step_cmd(self, obs: TurnConfirmObservation, model_curv: float,
                     path: _OsmActivePath) -> TurnConfirmCommand:
     cfg = self.cfg
     s = float(self.side.value)
-    side_tag = "r" if self.side == TurnSide.RIGHT else "l"
+    is_left = self.side == TurnSide.LEFT
+    side_tag = "l" if is_left else "r"
 
-    # 1. Straight approach lead-in: stay on modelV2 lane-keep until approaching the real corner
+    # 1. Straight approach lead-in: stay on guarded straight lane-keep until approaching the real corner
     #    (eliminates early turning into right curbs and ensures left turns enter the intersection box).
     #    Continuously re-anchor path from live 5 Hz GPS updates during long approaches to prevent drift.
     if not self._turn_arc_started:
@@ -619,12 +654,19 @@ class TurnConfirmController:
             self._odom_psi = 0.0
             self._path_idx = 0
 
-      margin_m = cfg.osm_lead_in_margin_m + cfg.osm_lead_in_time_s * obs.v_ego
+      if is_left:
+        margin_m = cfg.osm_left_lead_in_margin_m + cfg.osm_left_lead_in_time_s * obs.v_ego
+      else:
+        margin_m = cfg.osm_right_lead_in_margin_m + cfg.osm_right_lead_in_time_s * obs.v_ego
       trigger_x = max(0.0, path.lead_in_m - margin_m)
       if self._odom_x < trigger_x:
-        # Clamp opposite-side modelV2 drift so the car doesn't wander away from the upcoming corner
+        # Clamp both opposite drift AND premature inward modelV2 dive (especially left into oncoming!)
         opp_cap = cfg.osm_approach_max_opp_curv
-        approach_curv = max(model_curv, -opp_cap) if s > 0.0 else min(model_curv, opp_cap)
+        inward_cap = cfg.armed_max_curv
+        if s > 0.0:
+          approach_curv = _clamp(model_curv, -opp_cap, inward_cap)
+        else:
+          approach_curv = _clamp(model_curv, -inward_cap, opp_cap)
         self._last_cmd_curv = obs.current_curvature
         return self._cmd(obs, override_active=abs(approach_curv - model_curv) > 1e-5, hold_blinker_lat=True,
                          desired_curvature=approach_curv, reason=f"osm_approach_{side_tag}")
@@ -654,7 +696,7 @@ class TurnConfirmController:
 
     # 4. 100 Hz closed-loop Pure-Pursuit tracking onto right-hand exit lane
     d_avail = max(cfg.osm_min_setback_m, path.x_apex)
-    is_tight_confirm = d_avail < 9.5
+    is_tight_confirm = is_left or (d_avail < 9.5)
     ld_min = cfg.pp_tight_lookahead_m if is_tight_confirm else cfg.pp_min_lookahead_m
     ld = _clamp(ld_min + cfg.pp_lookahead_gain_s * obs.v_ego, ld_min, cfg.pp_max_lookahead_m)
     gx, gy = self._pure_pursuit_target(path, ld)
@@ -666,9 +708,14 @@ class TurnConfirmController:
     dist_sq = max(local_x * local_x + local_y * local_y, 1.0)
     pp_curv = 2.0 * local_y / dist_sq
 
-    # Adaptive kinematic feasibility bounds: wide approaches stay gentle (<= 0.112 1/m),
-    # tight stop-line confirms allow up to 0.145 1/m (still bounded by 2.6 m/s^2 lat accel).
-    base_max_k = _clamp(1.04 / d_avail, cfg.osm_max_kappa, cfg.osm_tight_max_kappa) if d_avail < 10.5 else cfg.osm_max_kappa
+    # Adaptive kinematic feasibility bounds: wide right approaches stay gentle (<= 0.112 1/m),
+    # left box-pivots & tight stop-line confirms allow up to 0.145 1/m (bounded by 2.6 m/s^2 lat accel).
+    if is_left:
+      base_max_k = cfg.osm_left_max_kappa
+    elif d_avail < 10.5:
+      base_max_k = _clamp(1.04 / d_avail, cfg.osm_max_kappa, cfg.osm_tight_max_kappa)
+    else:
+      base_max_k = cfg.osm_max_kappa
     v_sq = max(obs.v_ego * obs.v_ego, 1.0)
     max_k = min(base_max_k, cfg.max_lat_accel_ms2 / v_sq)
     pp_curv = _clamp(pp_curv, -max_k, max_k)
@@ -782,7 +829,9 @@ class TurnConfirmController:
         return self._cmd(obs, override_active=self._turn_arc_started, hold_blinker_lat=True,
                          desired_curvature=self._last_cmd_curv if self._turn_arc_started else model_curv,
                          reason="hazards_debounce_hold")
-      hold_lat = self.phase in (TurnConfirmPhase.INTENT_ARMED, TurnConfirmPhase.LOCKED)
+      if self.phase == TurnConfirmPhase.INTENT_ARMED:
+        return self._armed_straight_cmd(obs, model_curv, "hazards_debounce")
+      hold_lat = self.phase == TurnConfirmPhase.LOCKED
       return self._cmd(obs, override_active=False, hold_blinker_lat=hold_lat,
                        desired_curvature=model_curv, reason="hazards_debounce")
     self._hazards_s = 0.0
@@ -836,10 +885,9 @@ class TurnConfirmController:
         self._manual_recover_s += obs.dt
         if self._manual_recover_s + 1e-9 >= cfg.manual_pause_recover_s:
           self._arm(active_side)
-          self._armed_on_s = cfg.min_stalk_confirm_arm_s
+          self._armed_on_s = max(cfg.min_first_blink_s, cfg.min_stalk_confirm_arm_s)
           side_tag = "right" if self.side == TurnSide.RIGHT else "left"
-          return self._cmd(obs, override_active=False, hold_blinker_lat=True,
-                           desired_curvature=model_curv, reason=f"armed_{side_tag}_wait_confirm")
+          return self._armed_straight_cmd(obs, model_curv, f"armed_{side_tag}_wait_confirm")
       else:
         self._manual_recover_s = 0.0
       return self._cmd(obs, override_active=False, hold_blinker_lat=False,
@@ -867,8 +915,7 @@ class TurnConfirmController:
           return self._cmd(obs, override_active=False, hold_blinker_lat=False,
                            desired_curvature=model_curv, reason="speed_above_init_max")
         self._arm(active_side)
-        return self._cmd(obs, override_active=False, hold_blinker_lat=True,
-                         desired_curvature=model_curv, reason="rearmed_opposite_side")
+        return self._armed_straight_cmd(obs, model_curv, "rearmed_opposite_side")
 
       if obs.v_ego > cfg.v_init_max_ms:
         self.reset()
@@ -908,7 +955,7 @@ class TurnConfirmController:
         return self._abort(obs, "armed_manual_steer", phase=TurnConfirmPhase.MANUAL_PAUSED)
       self._armed_on_s += obs.dt
 
-      if stalk_rising and (self._armed_on_s + 1e-9 >= cfg.min_stalk_confirm_arm_s):
+      if cfg.allow_stalk_confirm and stalk_rising and (self._armed_on_s + 1e-9 >= cfg.min_stalk_confirm_arm_s):
         if abs(obs.current_curvature) > cfg.max_arm_curvature:
           return self._abort(obs, "wheel_already_turned", phase=TurnConfirmPhase.MANUAL_PAUSED)
         at_stop = obs.v_ego < cfg.v_hold_min_ms
@@ -918,8 +965,7 @@ class TurnConfirmController:
                            desired_curvature=obs.current_curvature, reason="confirmed_hold_stop")
       else:
         side_tag = "right" if self.side == TurnSide.RIGHT else "left"
-        return self._cmd(obs, override_active=False, hold_blinker_lat=True,
-                         desired_curvature=model_curv, reason=f"armed_{side_tag}_wait_confirm")
+        return self._armed_straight_cmd(obs, model_curv, f"armed_{side_tag}_wait_confirm")
 
     # 10. Confirmed / Active phases (TURN_HOLD_STOP, STEP_ON): run all active safety guards
     if active_side != self.side:
