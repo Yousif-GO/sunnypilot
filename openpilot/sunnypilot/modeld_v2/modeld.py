@@ -60,14 +60,30 @@ from openpilot.sunnypilot.selfdrive.controls.lib.relc import RoadEdgeLaneChangeC
 
 PROCESS_NAME = "openpilot.selfdrive.modeld.modeld_tinygrad"
 BIG_MODEL_TIMEOUT = 60
+STAGE2_MODEL_PKL_FLAG = "/data/media/0/muscat_stage2/active_model_pkl"
 
 
 def _pkl_exists(path):
   return os.path.exists(path)
 
 
-def _find_driving_pkl(bundle):
+def _get_combined_model_override(chestnut: bool = False, flag_path: str | None = None) -> str | None:
   if (override := os.environ.get('COMBINED_MODEL_PKL')) and _pkl_exists(override):
+    return override
+  path = STAGE2_MODEL_PKL_FLAG if flag_path is None else flag_path
+  if not chestnut and os.path.isfile(path):
+    try:
+      with open(path, encoding="utf-8") as f:
+        candidate = f.readline().strip()
+      if candidate and _pkl_exists(candidate):
+        return candidate
+    except OSError:
+      pass
+  return None
+
+
+def _find_driving_pkl(bundle, chestnut: bool = False):
+  if (override := _get_combined_model_override(chestnut=chestnut)):
     return override
   if bundle is None or not bundle.models:
     return None
@@ -98,8 +114,7 @@ class ModelState(ModelStateBase):
   def __init__(self, cam_w: int, cam_h: int, chestnut: bool = False):
     ModelStateBase.__init__(self)
 
-    env_pkl = os.environ.get('COMBINED_MODEL_PKL')
-    if env_pkl and os.path.exists(env_pkl):
+    if _get_combined_model_override(chestnut=chestnut):
       model_bundle = None
     else:
       model_bundle = get_active_bundle(chestnut=chestnut)
@@ -112,7 +127,7 @@ class ModelState(ModelStateBase):
     self.PLANPLUS_CONTROL: float = 1.0
     self.chestnut = chestnut
 
-    pkl_path = _find_driving_pkl(model_bundle)
+    pkl_path = _find_driving_pkl(model_bundle, chestnut=chestnut)
     assert pkl_path is not None, f"No driving pkl found for {'chestnut' if chestnut else 'small model'} — all models must be compiled with compile_modeld.py"
     self._init_combined(pkl_path, cam_w, cam_h, model_bundle)
 
@@ -273,7 +288,7 @@ def main(demo=False):
   cloudlog.bind(daemon=PROCESS_NAME)
   setproctitle(PROCESS_NAME)
 
-  CHESTNUT = _find_driving_pkl(get_active_bundle(chestnut=True)) is not None and (chestnut_present() or cable_connected())
+  CHESTNUT = _find_driving_pkl(get_active_bundle(chestnut=True), chestnut=True) is not None and (chestnut_present() or cable_connected())
   if CHESTNUT:
     from tinygrad.runtime.ops_amd import AMDDevice
     AMDDevice.wait_timeout_ms = 3000

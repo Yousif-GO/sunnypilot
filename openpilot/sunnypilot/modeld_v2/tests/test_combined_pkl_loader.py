@@ -53,6 +53,32 @@ class TestFindDrivingPkl(OpenpilotTestCase):
     assert result is not None
     assert 'driving_fof_tinygrad.pkl' in result
 
+  def test_stage2_active_model_pkl_flag_override(self, tmp_path, monkeypatch):
+    import os
+    from unittest import mock
+
+    flag = tmp_path / 'active_model_pkl'
+    stage2_pkl = tmp_path / 'muscat_stage2_v1_tinygrad.pkl'
+    env_pkl = tmp_path / 'env_override.pkl'
+    monkeypatch.setattr(modeld_module, 'STAGE2_MODEL_PKL_FLAG', str(flag))
+
+    with mock.patch.dict(os.environ, {}, clear=False):
+      os.environ.pop('COMBINED_MODEL_PKL', None)
+      assert _find_driving_pkl(None) is None
+      # Missing target pkl must fail closed
+      flag.write_text(str(stage2_pkl))
+      assert _find_driving_pkl(None) is None
+
+      # Existing stage2 pkl activates for small model, never for chestnut
+      stage2_pkl.write_bytes(b'stage2')
+      assert _find_driving_pkl(None, chestnut=False) == str(stage2_pkl)
+      assert _find_driving_pkl(None, chestnut=True) is None
+
+      # COMBINED_MODEL_PKL env takes precedence over flag
+      env_pkl.write_bytes(b'env')
+      os.environ['COMBINED_MODEL_PKL'] = str(env_pkl)
+      assert _find_driving_pkl(None, chestnut=False) == str(env_pkl)
+
 
 # Init — assertion guard
 

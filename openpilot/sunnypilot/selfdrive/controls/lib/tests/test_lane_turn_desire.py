@@ -1,3 +1,8 @@
+import os
+from pathlib import Path
+import tempfile
+from unittest import mock
+
 from openpilot.cereal import log, custom
 from openpilot.common.params import Params
 from openpilot.common.parameterized import parameterized
@@ -224,13 +229,16 @@ class TestStage2MuscatDesireOptIn(OpenpilotTestCase):
     # Respects lower lane_turn_value_ms
     assert resolve_stage2_turn_direction(True, 5.0, True, False, False, False, 5.2) == TurnDirection.none
 
-  def test_is_stage2_desire_enabled_env_and_flag(self, monkeypatch, tmp_path):
-    flag = tmp_path / "enable_desire"
-    monkeypatch.delenv("MUSCAT_STAGE2_DESIRE", raising=False)
-    assert is_stage2_desire_enabled(str(flag)) is False
-    flag.write_text("1")
-    assert is_stage2_desire_enabled(str(flag)) is True
-    monkeypatch.setenv("MUSCAT_STAGE2_DESIRE", "0")
-    assert is_stage2_desire_enabled(str(flag)) is False
-    monkeypatch.setenv("MUSCAT_STAGE2_DESIRE", "1")
-    assert is_stage2_desire_enabled(str(tmp_path / "missing")) is True
+  def test_is_stage2_desire_enabled_env_and_flag(self):
+    with tempfile.TemporaryDirectory() as tmpdir:
+      tmp_path = Path(tmpdir)
+      flag = tmp_path / "enable_desire"
+      with mock.patch.dict(os.environ, {}, clear=False):
+        os.environ.pop("MUSCAT_STAGE2_DESIRE", None)
+        assert is_stage2_desire_enabled(str(flag)) is False
+        flag.write_text("1")
+        assert is_stage2_desire_enabled(str(flag)) is True
+        os.environ["MUSCAT_STAGE2_DESIRE"] = "0"
+        assert is_stage2_desire_enabled(str(flag)) is False
+        os.environ["MUSCAT_STAGE2_DESIRE"] = "1"
+        assert is_stage2_desire_enabled(str(tmp_path / "missing")) is True
