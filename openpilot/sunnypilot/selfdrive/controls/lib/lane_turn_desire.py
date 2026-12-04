@@ -4,6 +4,7 @@ Copyright (c) 2021-, Haibin Wen, sunnypilot, and a number of other contributors.
 This file is part of sunnypilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 """
+import os
 from openpilot.cereal import custom
 
 from openpilot.common.constants import CV
@@ -12,6 +13,41 @@ from openpilot.common.params import Params
 TurnDirection = custom.ModelDataV2SP.TurnDirection
 
 LANE_CHANGE_SPEED_MIN = 20 * CV.MPH_TO_MS
+STAGE2_MAX_TURN_SPEED_MS = 6.95  # 25.0 km/h urban cornering cap matching Stage 2 Muscat training
+STAGE2_DESIRE_FLAG_PATH = "/data/media/0/muscat_stage2/enable_desire"
+
+
+def is_stage2_desire_enabled(flag_path: str = STAGE2_DESIRE_FLAG_PATH) -> bool:
+  """Opt-in gate for Stage 2 vision-embedding Desire injection (default OFF)."""
+  env_val = os.environ.get("MUSCAT_STAGE2_DESIRE", "").strip().lower()
+  if env_val in ("1", "true", "yes"):
+    return True
+  if env_val in ("0", "false", "no"):
+    return False
+  return os.path.exists(flag_path)
+
+
+def resolve_stage2_turn_direction(stage2_enabled: bool, lane_turn_value_ms: float,
+                                  left_blinker: bool, right_blinker: bool,
+                                  blindspot_left: bool, blindspot_right: bool,
+                                  v_ego: float) -> custom.ModelDataV2SP.TurnDirection:
+  """Pure resolver emitting TurnDirection for Stage 2 fine-tuned policies when explicitly opted in.
+
+  Default-OFF preserves uncontaminated Desire.none for Stage 1 StepRightTurnController.
+  """
+  if not stage2_enabled:
+    return TurnDirection.none
+  one_blinker = bool(left_blinker) != bool(right_blinker)
+  if not one_blinker:
+    return TurnDirection.none
+  max_speed_ms = min(float(lane_turn_value_ms), STAGE2_MAX_TURN_SPEED_MS)
+  if float(v_ego) >= max_speed_ms or float(v_ego) < 0.0:
+    return TurnDirection.none
+  if right_blinker and not blindspot_right:
+    return TurnDirection.turnRight
+  if left_blinker and not blindspot_left:
+    return TurnDirection.turnLeft
+  return TurnDirection.none
 
 
 def get_lane_turn_speed_limit_ms(params: Params) -> float:
@@ -41,10 +77,12 @@ class LaneTurnController:
     self.lane_turn_value = get_lane_turn_speed_limit_ms(self.params)
     self.param_read_counter = 0
     self.enabled = self.params.get_bool("LaneTurnDesire")
+    self.stage2_desire_enabled = is_stage2_desire_enabled()
 
   def read_params(self):
     self.enabled = self.params.get_bool("LaneTurnDesire")
     self.lane_turn_value = get_lane_turn_speed_limit_ms(self.params)
+    self.stage2_desire_enabled = is_stage2_desire_enabled()
 
   def update_params(self) -> None:
     if self.param_read_counter % 50 == 0:
@@ -52,10 +90,15 @@ class LaneTurnController:
     self.param_read_counter += 1
 
   def update_lane_turn(self, blindspot_left: bool, blindspot_right: bool, left_blinker: bool, right_blinker: bool, v_ego: float) -> None:
-    # custom-c4: StepRightTurnController in controlsd owns the LaneTurnDesire toggle.
-    # Keep modeld / modeld_v2 in uncontaminated Desire.none so the 6.6 s state_desire_q
-    # buffer does not pollute STEP_OFF vision road-lock search.
-    self.turn_direction = TurnDirection.none
+    # custom-c4: Default OFF keeps modeld / modeld_v2 in uncontaminated Desire.none.
+    # Only emits TurnDirection.turnLeft/turnRight when MUSCAT_STAGE2_DESIRE=1 or flag file exists.
+    if not self.enabled:
+      self.turn_direction = TurnDirection.none
+      return
+    self.turn_direction = resolve_stage2_turn_direction(
+      self.stage2_desire_enabled, self.lane_turn_value,
+      left_blinker, right_blinker, blindspot_left, blindspot_right, v_ego,
+    )
 
   def get_turn_direction(self):
     if not self.enabled:

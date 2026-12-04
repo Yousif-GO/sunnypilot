@@ -7,8 +7,11 @@ from openpilot.selfdrive.controls.lib.desire_helper import DesireHelper, LaneCha
 from openpilot.sunnypilot.selfdrive.controls.controlsd_ext import ControlsExt
 from openpilot.sunnypilot.selfdrive.controls.lib.lane_turn_desire import (
   LANE_CHANGE_SPEED_MIN,
+  STAGE2_MAX_TURN_SPEED_MS,
   LaneTurnController,
   is_right_turn_authorized,
+  is_stage2_desire_enabled,
+  resolve_stage2_turn_direction,
 )
 from openpilot.sunnypilot.selfdrive.controls.lib.auto_lane_change import AutoLaneChangeMode
 
@@ -199,3 +202,35 @@ class TestDesireHelperIntegration(OpenpilotTestCase):
       dh.update(carstate, True, 1.0, left_edge_detected=False, right_edge_detected=True)
     assert dh.lane_change_state == LaneChangeState.laneChangeStarting
     assert dh.desire == log.Desire.laneChangeLeft
+
+
+class TestStage2MuscatDesireOptIn(OpenpilotTestCase):
+  def test_default_off_preserves_none(self):
+    assert resolve_stage2_turn_direction(False, STAGE2_MAX_TURN_SPEED_MS, False, True, False, False, 4.0) == TurnDirection.none
+    assert resolve_stage2_turn_direction(False, STAGE2_MAX_TURN_SPEED_MS, True, False, False, False, 4.0) == TurnDirection.none
+
+  def test_opt_in_emits_left_and_right_below_cap(self):
+    assert resolve_stage2_turn_direction(True, 8.9, False, True, False, False, 4.5) == TurnDirection.turnRight
+    assert resolve_stage2_turn_direction(True, 8.9, True, False, False, False, 4.5) == TurnDirection.turnLeft
+
+  def test_opt_in_blocks_hazards_blindspot_and_high_speed(self):
+    # Hazards (both blinkers ON)
+    assert resolve_stage2_turn_direction(True, 8.9, True, True, False, False, 4.0) == TurnDirection.none
+    # Blindspot active
+    assert resolve_stage2_turn_direction(True, 8.9, False, True, False, True, 4.0) == TurnDirection.none
+    assert resolve_stage2_turn_direction(True, 8.9, True, False, True, False, 4.0) == TurnDirection.none
+    # Speed >= 25 km/h cap (6.95 m/s) even if lane_turn_value_ms is higher
+    assert resolve_stage2_turn_direction(True, 8.9, False, True, False, False, 7.0) == TurnDirection.none
+    # Respects lower lane_turn_value_ms
+    assert resolve_stage2_turn_direction(True, 5.0, True, False, False, False, 5.2) == TurnDirection.none
+
+  def test_is_stage2_desire_enabled_env_and_flag(self, monkeypatch, tmp_path):
+    flag = tmp_path / "enable_desire"
+    monkeypatch.delenv("MUSCAT_STAGE2_DESIRE", raising=False)
+    assert is_stage2_desire_enabled(str(flag)) is False
+    flag.write_text("1")
+    assert is_stage2_desire_enabled(str(flag)) is True
+    monkeypatch.setenv("MUSCAT_STAGE2_DESIRE", "0")
+    assert is_stage2_desire_enabled(str(flag)) is False
+    monkeypatch.setenv("MUSCAT_STAGE2_DESIRE", "1")
+    assert is_stage2_desire_enabled(str(tmp_path / "missing")) is True
