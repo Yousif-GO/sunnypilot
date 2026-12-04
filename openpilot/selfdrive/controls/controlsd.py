@@ -23,6 +23,7 @@ from openpilot.selfdrive.modeld.modeld import LAT_SMOOTH_SECONDS
 from openpilot.selfdrive.locationd.helpers import PoseCalibrator, Pose
 
 from openpilot.sunnypilot.selfdrive.controls.controlsd_ext import ControlsExt
+from openpilot.sunnypilot.selfdrive.controls.lib.blinker_pause_lateral import should_pause_lateral_for_manual_turn
 
 State = log.SelfdriveState.OpenpilotState
 LaneChangeState = log.LaneChangeState
@@ -53,6 +54,7 @@ class Controls(ControlsExt):
     self.curvature = 0.0
     self.desired_curvature = 0.0
     self._prev_steer_angle_deg = 0.0
+    self._blinker_manual_turn_hold = False
 
     self.pose_calibrator = PoseCalibrator()
     self.calibrated_pose: Pose | None = None
@@ -113,14 +115,17 @@ class Controls(ControlsExt):
     # Check which actuators can be enabled
     standstill = abs(CS.vEgo) <= max(self.CP.minSteerSpeed, 0.3) or CS.standstill
 
-    # custom-c4 (Map-Based Turns v2): pause lateral steering on blinkers EXCEPT when MapTurnController
-    # holds lateral control to approach and track a mapped/calibrated intersection trajectory
-    # (zero confirmation required; human owns throttle & brake; passive on straight roads/lane changes).
-    lat_ready = self.get_lat_active(self.sm, ignore_blinker=True) and not CS.steerFaultTemporary and \
-                not CS.steerFaultPermanent and (not standstill or self.CP.steerAtStandstill)
-    turn_cmd = self.update_map_turn(self.sm, DT_CTRL, lat_ready, self.curvature, self.calibrated_pose)
-    _lat_active = self.get_lat_active(self.sm, ignore_blinker=turn_cmd.hold_blinker_lat)
-    blinker_pause = (CS.leftBlinker or CS.rightBlinker) and not turn_cmd.hold_blinker_lat
+    # custom-c4 (Manual-Turn Data Mode): run update_map_turn strictly passively for route
+    # calibration logging, pause lateral steering whenever either blinker is active, and hold pause
+    # until the steering wheel unwinds back within +/-35 deg so the driver owns every 90 deg turn.
+    self.update_map_turn(self.sm, DT_CTRL, False, self.curvature, self.calibrated_pose, manual_turns_only=True)
+    _lat_active = self.get_lat_active(self.sm)
+    blinker_active = bool(CS.leftBlinker or CS.rightBlinker)
+    blinker_pause, self._blinker_manual_turn_hold = should_pause_lateral_for_manual_turn(
+      blinker_active, float(CS.steeringAngleDeg), self._blinker_manual_turn_hold,
+    )
+    if not _lat_active and not blinker_active:
+      self._blinker_manual_turn_hold = False
     CC.latActive = _lat_active and not CS.steerFaultTemporary and not CS.steerFaultPermanent and \
                    not blinker_pause and (not standstill or self.CP.steerAtStandstill)
     # custom-c4: lateral-only mode — disengage longitudinal control so the driver always controls throttle/brake
@@ -145,9 +150,7 @@ class Controls(ControlsExt):
 
     # Steering PID loop and lateral MPC
     # Reset desired curvature to current to avoid violating the limits on engage
-    if CC.latActive and turn_cmd.override_active:
-      new_desired_curvature = turn_cmd.desired_curvature
-    elif self.sm.valid['lateralManeuverPlan']:
+    if self.sm.valid['lateralManeuverPlan']:
       new_desired_curvature = self.sm['lateralManeuverPlan'].desiredCurvature if CC.latActive else self.curvature
     else:
       new_desired_curvature = model_v2.action.desiredCurvature if CC.latActive else self.curvature

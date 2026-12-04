@@ -10,6 +10,22 @@ from openpilot.common.constants import CV
 from openpilot.common.params import Params
 
 
+def should_pause_lateral_for_manual_turn(
+  blinker_active: bool,
+  steering_angle_deg: float,
+  prev_hold: bool,
+  release_angle_deg: float = 35.0,
+) -> tuple[bool, bool]:
+  """Pause lateral control whenever a turn signal is active, and hold pause if the
+  blinker auto-cancels mid-turn until the steering wheel unwinds within release_angle_deg.
+  """
+  if blinker_active:
+    return True, True
+  if prev_hold and abs(steering_angle_deg) > release_angle_deg:
+    return True, True
+  return False, False
+
+
 class BlinkerPauseLateral:
   def __init__(self):
     self.params = Params()

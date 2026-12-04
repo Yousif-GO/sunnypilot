@@ -7,7 +7,10 @@ See the LICENSE.md file in the root directory for more details.
 from opendbc.car.structs import car
 
 from openpilot.common.constants import CV
-from openpilot.sunnypilot.selfdrive.controls.lib.blinker_pause_lateral import BlinkerPauseLateral
+from openpilot.sunnypilot.selfdrive.controls.lib.blinker_pause_lateral import (
+  BlinkerPauseLateral,
+  should_pause_lateral_for_manual_turn,
+)
 from openpilot.common.test import OpenpilotTestCase
 
 
@@ -71,6 +74,23 @@ class TestBlinkerPauseLateral(OpenpilotTestCase):
       (True, True): False
     }
     self._test_should_blinker_pause_lateral(expected_results)
+
+  def test_manual_turn_pause_and_midturn_unwind_hold(self):
+    # Active blinker always pauses regardless of steering wheel angle
+    assert should_pause_lateral_for_manual_turn(True, 0.0, False) == (True, True)
+    assert should_pause_lateral_for_manual_turn(True, 220.0, True) == (True, True)
+
+    # Gentle lane change (|angle| <= 35 deg) resumes as soon as blinker turns off
+    assert should_pause_lateral_for_manual_turn(False, 12.0, True) == (False, False)
+
+    # Blinker auto-cancels mid-90-deg turn: stays paused until wheel unwinds <= 35 deg
+    assert should_pause_lateral_for_manual_turn(False, 200.0, True) == (True, True)
+    assert should_pause_lateral_for_manual_turn(False, -80.0, True) == (True, True)
+    assert should_pause_lateral_for_manual_turn(False, 36.0, True) == (True, True)
+    assert should_pause_lateral_for_manual_turn(False, 35.0, True) == (False, False)
+
+    # Sharp road curve WITHOUT any blinker must NOT pause
+    assert should_pause_lateral_for_manual_turn(False, 60.0, False) == (False, False)
 
   def test_just_below_min_speed(self):
     self.CS.vEgo = (20 * CV.MPH_TO_MS) - 0.01

@@ -320,7 +320,8 @@ class ControlsExt(ModelStateBase):
     write_map_turn_hud_snapshot(payload)
 
   def update_map_turn(self, sm: messaging.SubMaster, dt: float, lat_ready: bool,
-                      current_curvature: float, calibrated_pose) -> MapTurnCommand:
+                      current_curvature: float, calibrated_pose,
+                      *, manual_turns_only: bool = True) -> MapTurnCommand:
     """100 Hz Map-Based Per-Intersection Trajectory Planner, Tracker & Route Calibrator."""
     CS = sm['carState']
     model_v2 = sm['modelV2']
@@ -338,7 +339,7 @@ class ControlsExt(ModelStateBase):
     # Passive 5 Hz repeated-route calibration recorder (learns from clean human & DONE turns; never yielded fights)
     recorder = getattr(self, "_cal_recorder", None)
     if recorder is not None and pose_valid:
-      allow_rec = self.map_turn.phase != MapTurnPhase.YIELDED
+      allow_rec = True if manual_turns_only else (self.map_turn.phase != MapTurnPhase.YIELDED)
       cal_updated = recorder.update(
         now, rear_lat, rear_lon, heading_deg, float(CS.vEgo),
         self._pose_hacc, self._pose_fused, allow_record=allow_rec,
@@ -355,7 +356,7 @@ class ControlsExt(ModelStateBase):
     graph = getattr(self, "_map_road_graph", None)
     store = getattr(self, "_cal_store", None)
 
-    if side == 0 or not pose_valid or CS.vEgo > 8.5:
+    if manual_turns_only or side == 0 or not pose_valid or CS.vEgo > 8.5:
       self._map_last_side = 0
       self._map_cached_match = None
     elif self.map_turn.phase in (MapTurnPhase.TRACKING, MapTurnPhase.DONE):
@@ -380,7 +381,7 @@ class ControlsExt(ModelStateBase):
 
     obs = MapTurnObservation(
       dt=dt,
-      enabled=bool(self.lane_turn_desire_enabled),
+      enabled=bool(self.lane_turn_desire_enabled and not manual_turns_only),
       lat_ready=bool(lat_ready),
       v_ego=float(CS.vEgo),
       yaw_rate_rad_s=yaw_rate_rad_s,
