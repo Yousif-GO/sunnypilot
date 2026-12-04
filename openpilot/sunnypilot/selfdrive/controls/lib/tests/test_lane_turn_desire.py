@@ -16,7 +16,10 @@ from openpilot.sunnypilot.selfdrive.controls.lib.lane_turn_desire import (
   LaneTurnController,
   is_right_turn_authorized,
   is_stage2_desire_enabled,
+  is_stage2_steer_enabled,
   resolve_stage2_turn_direction,
+  should_allow_stage2_turn_steer,
+  update_stage2_blinker_pause,
 )
 from openpilot.sunnypilot.selfdrive.controls.lib.auto_lane_change import AutoLaneChangeMode
 
@@ -242,3 +245,71 @@ class TestStage2MuscatDesireOptIn(OpenpilotTestCase):
         assert is_stage2_desire_enabled(str(flag)) is False
         os.environ["MUSCAT_STAGE2_DESIRE"] = "1"
         assert is_stage2_desire_enabled(str(tmp_path / "missing")) is True
+
+  def test_is_stage2_steer_enabled_requires_desire_and_flag(self):
+    with tempfile.TemporaryDirectory() as tmpdir:
+      tmp_path = Path(tmpdir)
+      desire_flag = tmp_path / "enable_desire"
+      steer_flag = tmp_path / "enable_steer"
+      with mock.patch.dict(os.environ, {}, clear=False):
+        os.environ.pop("MUSCAT_STAGE2_DESIRE", None)
+        os.environ.pop("MUSCAT_STAGE2_STEER", None)
+        # Default OFF even if steer_flag exists without desire_flag
+        steer_flag.write_text("1")
+        assert is_stage2_steer_enabled(str(steer_flag), str(desire_flag)) is False
+        # Active once both desire and steer flags exist
+        desire_flag.write_text("1")
+        assert is_stage2_steer_enabled(str(steer_flag), str(desire_flag)) is True
+        # Explicit env disable wins
+        os.environ["MUSCAT_STAGE2_STEER"] = "0"
+        assert is_stage2_steer_enabled(str(steer_flag), str(desire_flag)) is False
+        # Desire OFF always forces steer OFF even if MUSCAT_STAGE2_STEER=1
+        os.environ["MUSCAT_STAGE2_STEER"] = "1"
+        os.environ["MUSCAT_STAGE2_DESIRE"] = "0"
+        assert is_stage2_steer_enabled(str(steer_flag), str(desire_flag)) is False
+
+  def test_should_allow_stage2_turn_steer_fail_closed(self):
+    assert should_allow_stage2_turn_steer(True, True, 8.9, False, True, False, False, 4.2, True) is True
+    assert should_allow_stage2_turn_steer(True, True, 8.9, True, False, False, False, 4.2, True) is True
+    # Blocked by steer OFF, LaneTurnDesire OFF, invalid model, hazards, blindspot, or >= 25 km/h
+    assert should_allow_stage2_turn_steer(False, True, 8.9, False, True, False, False, 4.2, True) is False
+    assert should_allow_stage2_turn_steer(True, False, 8.9, False, True, False, False, 4.2, True) is False
+    assert should_allow_stage2_turn_steer(True, True, 8.9, False, True, False, False, 4.2, False) is False
+    assert should_allow_stage2_turn_steer(True, True, 8.9, True, True, False, False, 4.2, True) is False
+    assert should_allow_stage2_turn_steer(True, True, 8.9, False, True, False, True, 4.2, True) is False
+    assert should_allow_stage2_turn_steer(True, True, 8.9, True, False, True, False, 4.2, True) is False
+    assert should_allow_stage2_turn_steer(True, True, 8.9, False, True, False, False, 7.0, True) is False
+
+  def test_update_stage2_blinker_pause_lifecycle_and_yield(self):
+    # 1. Default OFF (stage2_turn_allowed=False) pauses on blinker and holds through +/-35 deg unwind
+    pause, hold, active = update_stage2_blinker_pause(True, 0.0, False, True, False, False, False)
+    assert (pause, hold, active) == (True, True, False)
+    pause, hold, active = update_stage2_blinker_pause(False, 55.0, False, True, False, hold, active)
+    assert (pause, hold, active) == (True, True, False)
+    pause, hold, active = update_stage2_blinker_pause(False, 20.0, False, True, False, hold, active)
+    assert (pause, hold, active) == (False, False, False)
+
+    # 2. Authorized Stage 2 turn steers through corner & mid-turn blinker auto-cancel
+    pause, hold, active = update_stage2_blinker_pause(True, 10.0, False, True, True, False, False)
+    assert (pause, hold, active) == (False, False, True)
+    pause, hold, active = update_stage2_blinker_pause(False, 120.0, False, True, False, hold, active)
+    assert (pause, hold, active) == (False, False, True)
+    pause, hold, active = update_stage2_blinker_pause(False, 25.0, False, True, False, hold, active)
+    assert (pause, hold, active) == (False, False, False)
+
+    # 3. Driver steering override mid-turn yields IMMEDIATELY and stays manual until unwind <= 35 deg
+    pause, hold, active = update_stage2_blinker_pause(True, 80.0, False, True, True, False, False)
+    assert (pause, hold, active) == (False, False, True)
+    pause, hold, active = update_stage2_blinker_pause(True, 95.0, True, True, True, hold, active)
+    assert (pause, hold, active) == (True, True, False)
+    # Even if driver releases torque while blinker is off and wheel > 35 deg, stay paused
+    pause, hold, active = update_stage2_blinker_pause(False, 60.0, False, True, False, hold, active)
+    assert (pause, hold, active) == (True, True, False)
+    pause, hold, active = update_stage2_blinker_pause(False, 15.0, False, True, False, hold, active)
+    assert (pause, hold, active) == (False, False, False)
+
+    # 4. Mid-turn safety abort (e.g. blindspot or >25 km/h while blinker ON) fails closed
+    pause, hold, active = update_stage2_blinker_pause(True, 45.0, False, True, True, False, False)
+    assert (pause, hold, active) == (False, False, True)
+    pause, hold, active = update_stage2_blinker_pause(True, 50.0, False, True, False, hold, active)
+    assert (pause, hold, active) == (True, True, False)

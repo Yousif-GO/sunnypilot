@@ -21,7 +21,11 @@ from openpilot.sunnypilot.selfdrive.controls.lib.intersection_calibrator import 
   IntersectionCalibrationStore,
   TurnCalibrationRecorder,
 )
-from openpilot.sunnypilot.selfdrive.controls.lib.lane_turn_desire import get_lane_turn_speed_limit_ms, is_right_turn_authorized
+from openpilot.sunnypilot.selfdrive.controls.lib.lane_turn_desire import (
+  get_lane_turn_speed_limit_ms,
+  is_right_turn_authorized,
+  is_stage2_steer_enabled,
+)
 from openpilot.sunnypilot.selfdrive.controls.lib.latcontrol_torque_v0 import LatControlTorque as LatControlTorqueV0
 from openpilot.sunnypilot.selfdrive.controls.lib.map_road_graph import (
   IntersectionMatch,
@@ -57,6 +61,7 @@ class ControlsExt(ModelStateBase):
     self.blinker_pause_lateral = BlinkerPauseLateral()
     self.lane_turn_desire_enabled = self.params.get_bool("LaneTurnDesire")
     self.lane_turn_speed_limit_ms = get_lane_turn_speed_limit_ms(self.params)
+    self.stage2_steer_enabled = is_stage2_steer_enabled()
     self.turn_confirm = TurnConfirmController()
     self._prev_turn_confirm_phase = TurnConfirmPhase.IDLE
     self._tesla_can_sock = messaging.sub_sock('can') if self.CP.brand == "tesla" else None
@@ -120,6 +125,7 @@ class ControlsExt(ModelStateBase):
       self.blinker_pause_lateral.get_params()
       self.lane_turn_desire_enabled = self.params.get_bool("LaneTurnDesire")
       self.lane_turn_speed_limit_ms = get_lane_turn_speed_limit_ms(self.params)
+      self.stage2_steer_enabled = is_stage2_steer_enabled()
 
       if self.CP.lateralTuning.which() == 'torque':
         self.lat_delay = get_lat_delay(self.params, sm["lateralDelay"].lateralDelay)

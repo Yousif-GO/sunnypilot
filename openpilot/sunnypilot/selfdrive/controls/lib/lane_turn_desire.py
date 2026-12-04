@@ -15,16 +15,79 @@ TurnDirection = custom.ModelDataV2SP.TurnDirection
 LANE_CHANGE_SPEED_MIN = 20 * CV.MPH_TO_MS
 STAGE2_MAX_TURN_SPEED_MS = 6.95  # 25.0 km/h urban cornering cap matching Stage 2 Muscat training
 STAGE2_DESIRE_FLAG_PATH = "/data/media/0/muscat_stage2/enable_desire"
+STAGE2_STEER_FLAG_PATH = "/data/media/0/muscat_stage2/enable_steer"
+
+
+def _read_bool_env(name: str) -> bool | None:
+  val = os.environ.get(name, "").strip().lower()
+  if val in ("1", "true", "yes"):
+    return True
+  if val in ("0", "false", "no"):
+    return False
+  return None
 
 
 def is_stage2_desire_enabled(flag_path: str = STAGE2_DESIRE_FLAG_PATH) -> bool:
   """Opt-in gate for Stage 2 vision-embedding Desire injection (default OFF)."""
-  env_val = os.environ.get("MUSCAT_STAGE2_DESIRE", "").strip().lower()
-  if env_val in ("1", "true", "yes"):
-    return True
-  if env_val in ("0", "false", "no"):
-    return False
+  env_override = _read_bool_env("MUSCAT_STAGE2_DESIRE")
+  if env_override is not None:
+    return env_override
   return os.path.exists(flag_path)
+
+
+def is_stage2_steer_enabled(flag_path: str = STAGE2_STEER_FLAG_PATH,
+                            desire_flag_path: str = STAGE2_DESIRE_FLAG_PATH) -> bool:
+  """Opt-in gate for Stage 2 active blinker-turn steering in controlsd (default OFF)."""
+  if not is_stage2_desire_enabled(desire_flag_path):
+    return False
+  env_override = _read_bool_env("MUSCAT_STAGE2_STEER")
+  if env_override is not None:
+    return env_override
+  return os.path.exists(flag_path)
+
+
+def should_allow_stage2_turn_steer(stage2_steer_enabled: bool, lane_turn_desire_enabled: bool,
+                                   lane_turn_value_ms: float, left_blinker: bool, right_blinker: bool,
+                                   blindspot_left: bool, blindspot_right: bool, v_ego: float,
+                                   model_valid: bool) -> bool:
+  """Fail-closed authorization for active Stage 2 turn steering on single-blinker city corners."""
+  if not (stage2_steer_enabled and lane_turn_desire_enabled and model_valid):
+    return False
+  return resolve_stage2_turn_direction(
+    True, lane_turn_value_ms, left_blinker, right_blinker, blindspot_left, blindspot_right, v_ego,
+  ) != TurnDirection.none
+
+
+def update_stage2_blinker_pause(blinker_active: bool, steering_angle_deg: float,
+                                steering_pressed: bool, lat_ready: bool,
+                                stage2_turn_allowed: bool, prev_manual_hold: bool,
+                                prev_stage2_turn_active: bool,
+                                release_angle_deg: float = 35.0) -> tuple[bool, bool, bool]:
+  """Arbitrate blinker pause between manual turns and opt-in Stage 2 steering.
+
+  Returns (blinker_pause, manual_hold, stage2_turn_active). Any driver override
+  (steering_pressed=True) during an active Stage 2 turn yields immediately to manual
+  hold until blinkers clear and steering unwinds within +/-release_angle_deg.
+  """
+  if not lat_ready and not blinker_active:
+    return False, False, False
+
+  if prev_manual_hold:
+    if blinker_active or abs(steering_angle_deg) > release_angle_deg:
+      return True, True, False
+    return False, False, False
+
+  if (stage2_turn_allowed or prev_stage2_turn_active) and steering_pressed:
+    return True, True, False
+
+  if blinker_active:
+    if stage2_turn_allowed:
+      return False, False, True
+    return True, True, False
+
+  if prev_stage2_turn_active and abs(steering_angle_deg) > release_angle_deg:
+    return False, False, True
+  return False, False, False
 
 
 def resolve_stage2_turn_direction(stage2_enabled: bool, lane_turn_value_ms: float,
