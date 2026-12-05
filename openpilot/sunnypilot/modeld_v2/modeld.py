@@ -56,11 +56,32 @@ from openpilot.sunnypilot.modeld_v2.helpers import load_model
 from openpilot.sunnypilot.modeld_v2.frame_fusion import fused_with_warp
 from openpilot.sunnypilot.modeld_v2.model_adapters import get_model_adapter
 from openpilot.sunnypilot.models.helpers import get_active_bundle
+from openpilot.sunnypilot.selfdrive.controls.lib.lane_turn_desire import is_stage2_desire_enabled
 from openpilot.sunnypilot.selfdrive.controls.lib.relc import RoadEdgeLaneChangeController
 
 PROCESS_NAME = "openpilot.selfdrive.modeld.modeld_tinygrad"
 BIG_MODEL_TIMEOUT = 60
 STAGE2_MODEL_PKL_FLAG = "/data/media/0/muscat_stage2/active_model_pkl"
+STAGE2_DESIRE_REPULSE_FRAMES = 92  # 4.6 s @ 20 Hz: refresh 1-frame turn pulse right before 5.0 s (100-frame) desire_q expiry
+
+
+def compute_desire_pulse(cur_desire: np.ndarray, prev_desire: np.ndarray,
+                         stage2_desire_enabled: bool = False,
+                         frames_since_pulse: int = 0,
+                         repulse_frames: int = STAGE2_DESIRE_REPULSE_FRAMES) -> tuple[np.ndarray, int]:
+  """Rising-edge desire pulse with opt-in Stage 2 turnLeft/turnRight keepalive before 5s desire_q expiry."""
+  rising = np.where(cur_desire - prev_desire > .99, cur_desire, 0.0).astype(cur_desire.dtype, copy=False)
+  turn_active = len(cur_desire) > 2 and (cur_desire[1] > 0.5 or cur_desire[2] > 0.5)
+  if np.any(rising > 0.5):
+    return rising, 0
+  if not (stage2_desire_enabled and turn_active):
+    return rising, 0
+  next_frames = frames_since_pulse + 1
+  if next_frames >= repulse_frames:
+    pulse = np.zeros_like(cur_desire)
+    pulse[1:3] = cur_desire[1:3]
+    return pulse, 0
+  return rising, next_frames
 
 
 def _pkl_exists(path):
@@ -162,12 +183,15 @@ class ModelState(ModelStateBase):
 
     self.parser = Parser()
     self.prev_desire = np.zeros(self.constants.DESIRE_LEN, dtype=np.float32)
+    self._desire_hold_frames = 0
+    self.stage2_desire_enabled = is_stage2_desire_enabled()
 
   def warmup(self) -> None:
     dummy_frames, transforms, dummy_inputs = self.adapter.get_dummy_inputs()
     self.run(dummy_frames, transforms, dummy_inputs)
     self.adapter.reset_warmup_buffers()
     self.prev_desire[:] = 0
+    self._desire_hold_frames = 0
 
   @property
   def mlsim(self) -> bool:
@@ -188,8 +212,13 @@ class ModelState(ModelStateBase):
 
     desire_key = self.desire_key
     inputs[desire_key][0] = 0
-    (self.numpy_inputs[desire_key].flat if self.adapter.is_native else self.numpy_inputs[desire_key])[:] = \
-      np.where(inputs[desire_key] - self.prev_desire > .99, inputs[desire_key], 0)
+    pulse, self._desire_hold_frames = compute_desire_pulse(
+      inputs[desire_key],
+      self.prev_desire,
+      stage2_desire_enabled=getattr(self, 'stage2_desire_enabled', False),
+      frames_since_pulse=getattr(self, '_desire_hold_frames', 0),
+    )
+    (self.numpy_inputs[desire_key].flat if self.adapter.is_native else self.numpy_inputs[desire_key])[:] = pulse
     self.prev_desire[:] = inputs[desire_key]
 
     for key in ('traffic_convention', 'lateral_control_params', 'action_t'):
@@ -439,6 +468,7 @@ def main(demo=False):
     if sm.frame % 60 == 0:
       model.lat_delay = get_lat_delay(params, sm["lateralDelay"].lateralDelay)
       model.PLANPLUS_CONTROL = params.get("PlanplusControl", return_default=True)
+      model.stage2_desire_enabled = is_stage2_desire_enabled()
       camera_offset_helper.set_offset(params.get("CameraOffset", return_default=True))
       blendful_enabled = params.get_bool("Blendful")
     lat_delay = model.lat_delay + model.LAT_SMOOTH_SECONDS

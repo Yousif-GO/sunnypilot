@@ -24,6 +24,7 @@ from openpilot.selfdrive.locationd.helpers import PoseCalibrator, Pose
 
 from openpilot.sunnypilot.selfdrive.controls.controlsd_ext import ControlsExt
 from openpilot.sunnypilot.selfdrive.controls.lib.lane_turn_desire import (
+  is_stage2_driver_override,
   should_allow_stage2_turn_steer,
   update_stage2_blinker_pause,
 )
@@ -59,6 +60,7 @@ class Controls(ControlsExt):
     self._prev_steer_angle_deg = 0.0
     self._blinker_manual_turn_hold = False
     self._stage2_turn_active = False
+    self._stage2_override_ticks = 0
 
     self.pose_calibrator = PoseCalibrator()
     self.calibrated_pose: Pose | None = None
@@ -122,7 +124,7 @@ class Controls(ControlsExt):
     # custom-c4: run update_map_turn strictly passively for route calibration logging.
     # Default-OFF pauses lateral on all blinkers through +/-35 deg unwind; when Stage 2 active
     # steer is opted in (`enable_steer` + `enable_desire`), allow modelV2 vision-policy turns
-    # below 25 km/h with immediate driver-override yield (`steeringPressed`).
+    # below 30.6 km/h with debounced driver-override yield (>= 1.8 Nm or 0.15 s hold).
     self.update_map_turn(self.sm, DT_CTRL, False, self.curvature, self.calibrated_pose, manual_turns_only=True)
     blinker_active = bool(CS.leftBlinker or CS.rightBlinker)
     model_valid = bool(self.sm.alive['modelV2'] and self.sm.valid['modelV2'])
@@ -137,15 +139,25 @@ class Controls(ControlsExt):
       float(CS.vEgo),
       model_valid,
     )
+    if self.stage2_steer_enabled and (blinker_active or self._stage2_turn_active):
+      stage2_steering_pressed, self._stage2_override_ticks = is_stage2_driver_override(
+        bool(CS.steeringPressed),
+        float(CS.steeringTorque),
+        self._stage2_override_ticks,
+      )
+    else:
+      self._stage2_override_ticks = 0
+      stage2_steering_pressed = bool(CS.steeringPressed)
     _lat_active = self.get_lat_active(self.sm, ignore_blinker=stage2_turn_allowed)
     blinker_pause, self._blinker_manual_turn_hold, self._stage2_turn_active = update_stage2_blinker_pause(
       blinker_active=blinker_active,
       steering_angle_deg=float(CS.steeringAngleDeg),
-      steering_pressed=bool(CS.steeringPressed),
+      steering_pressed=stage2_steering_pressed,
       lat_ready=bool(_lat_active),
       stage2_turn_allowed=stage2_turn_allowed,
       prev_manual_hold=self._blinker_manual_turn_hold,
       prev_stage2_turn_active=self._stage2_turn_active,
+      stage2_steer_enabled=self.stage2_steer_enabled,
     )
     CC.latActive = _lat_active and not CS.steerFaultTemporary and not CS.steerFaultPermanent and \
                    not blinker_pause and (not standstill or self.CP.steerAtStandstill)

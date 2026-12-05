@@ -13,9 +13,12 @@ from openpilot.sunnypilot.selfdrive.controls.controlsd_ext import ControlsExt
 from openpilot.sunnypilot.selfdrive.controls.lib.lane_turn_desire import (
   LANE_CHANGE_SPEED_MIN,
   STAGE2_MAX_TURN_SPEED_MS,
+  STAGE2_OVERRIDE_HOLD_TICKS,
+  STAGE2_OVERRIDE_TORQUE_NM,
   LaneTurnController,
   is_right_turn_authorized,
   is_stage2_desire_enabled,
+  is_stage2_driver_override,
   is_stage2_steer_enabled,
   resolve_stage2_turn_direction,
   should_allow_stage2_turn_steer,
@@ -227,8 +230,13 @@ class TestStage2MuscatDesireOptIn(OpenpilotTestCase):
     # Blindspot active
     assert resolve_stage2_turn_direction(True, 8.9, False, True, False, True, 4.0) == TurnDirection.none
     assert resolve_stage2_turn_direction(True, 8.9, True, False, True, False, 4.0) == TurnDirection.none
-    # Speed >= 25 km/h cap (6.95 m/s) even if lane_turn_value_ms is higher
-    assert resolve_stage2_turn_direction(True, 8.9, False, True, False, False, 7.0) == TurnDirection.none
+    # Decelerating 25.2–30.2 km/h (7.0–8.4 m/s) now allowed under calibrated 8.50 m/s (30.6 km/h) cap
+    assert resolve_stage2_turn_direction(True, 8.9, False, True, False, False, 7.0) == TurnDirection.turnRight
+    assert resolve_stage2_turn_direction(True, 8.9, True, False, False, False, 8.4) == TurnDirection.turnLeft
+    # Speed >= 30.6 km/h cap (8.50 m/s) blocked even if lane_turn_value_ms is higher
+    assert STAGE2_MAX_TURN_SPEED_MS == 8.50
+    assert resolve_stage2_turn_direction(True, 8.9, False, True, False, False, 8.50) == TurnDirection.none
+    assert resolve_stage2_turn_direction(True, 8.9, False, True, False, False, 8.60) == TurnDirection.none
     # Respects lower lane_turn_value_ms
     assert resolve_stage2_turn_direction(True, 5.0, True, False, False, False, 5.2) == TurnDirection.none
 
@@ -271,17 +279,18 @@ class TestStage2MuscatDesireOptIn(OpenpilotTestCase):
   def test_should_allow_stage2_turn_steer_fail_closed(self):
     assert should_allow_stage2_turn_steer(True, True, 8.9, False, True, False, False, 4.2, True) is True
     assert should_allow_stage2_turn_steer(True, True, 8.9, True, False, False, False, 4.2, True) is True
-    # Blocked by steer OFF, LaneTurnDesire OFF, invalid model, hazards, blindspot, or >= 25 km/h
+    assert should_allow_stage2_turn_steer(True, True, 8.9, False, True, False, False, 7.8, True) is True
+    # Blocked by steer OFF, LaneTurnDesire OFF, invalid model, hazards, blindspot, or >= 30.6 km/h
     assert should_allow_stage2_turn_steer(False, True, 8.9, False, True, False, False, 4.2, True) is False
     assert should_allow_stage2_turn_steer(True, False, 8.9, False, True, False, False, 4.2, True) is False
     assert should_allow_stage2_turn_steer(True, True, 8.9, False, True, False, False, 4.2, False) is False
     assert should_allow_stage2_turn_steer(True, True, 8.9, True, True, False, False, 4.2, True) is False
     assert should_allow_stage2_turn_steer(True, True, 8.9, False, True, False, True, 4.2, True) is False
     assert should_allow_stage2_turn_steer(True, True, 8.9, True, False, True, False, 4.2, True) is False
-    assert should_allow_stage2_turn_steer(True, True, 8.9, False, True, False, False, 7.0, True) is False
+    assert should_allow_stage2_turn_steer(True, True, 8.9, False, True, False, False, 8.6, True) is False
 
   def test_update_stage2_blinker_pause_lifecycle_and_yield(self):
-    # 1. Default OFF (stage2_turn_allowed=False) pauses on blinker and holds through +/-35 deg unwind
+    # 1. Default OFF (stage2_turn_allowed=False, stage2_steer_enabled=False) pauses on blinker and holds through +/-35 deg unwind
     pause, hold, active = update_stage2_blinker_pause(True, 0.0, False, True, False, False, False)
     assert (pause, hold, active) == (True, True, False)
     pause, hold, active = update_stage2_blinker_pause(False, 55.0, False, True, False, hold, active)
@@ -290,26 +299,58 @@ class TestStage2MuscatDesireOptIn(OpenpilotTestCase):
     assert (pause, hold, active) == (False, False, False)
 
     # 2. Authorized Stage 2 turn steers through corner & mid-turn blinker auto-cancel
-    pause, hold, active = update_stage2_blinker_pause(True, 10.0, False, True, True, False, False)
+    pause, hold, active = update_stage2_blinker_pause(True, 10.0, False, True, True, False, False, stage2_steer_enabled=True)
     assert (pause, hold, active) == (False, False, True)
-    pause, hold, active = update_stage2_blinker_pause(False, 120.0, False, True, False, hold, active)
+    pause, hold, active = update_stage2_blinker_pause(False, 120.0, False, True, False, hold, active, stage2_steer_enabled=True)
     assert (pause, hold, active) == (False, False, True)
-    pause, hold, active = update_stage2_blinker_pause(False, 25.0, False, True, False, hold, active)
+    pause, hold, active = update_stage2_blinker_pause(False, 25.0, False, True, False, hold, active, stage2_steer_enabled=True)
     assert (pause, hold, active) == (False, False, False)
 
     # 3. Driver steering override mid-turn yields IMMEDIATELY and stays manual until unwind <= 35 deg
-    pause, hold, active = update_stage2_blinker_pause(True, 80.0, False, True, True, False, False)
+    pause, hold, active = update_stage2_blinker_pause(True, 80.0, False, True, True, False, False, stage2_steer_enabled=True)
     assert (pause, hold, active) == (False, False, True)
-    pause, hold, active = update_stage2_blinker_pause(True, 95.0, True, True, True, hold, active)
+    pause, hold, active = update_stage2_blinker_pause(True, 95.0, True, True, True, hold, active, stage2_steer_enabled=True)
     assert (pause, hold, active) == (True, True, False)
     # Even if driver releases torque while blinker is off and wheel > 35 deg, stay paused
-    pause, hold, active = update_stage2_blinker_pause(False, 60.0, False, True, False, hold, active)
+    pause, hold, active = update_stage2_blinker_pause(False, 60.0, False, True, False, hold, active, stage2_steer_enabled=True)
     assert (pause, hold, active) == (True, True, False)
-    pause, hold, active = update_stage2_blinker_pause(False, 15.0, False, True, False, hold, active)
+    pause, hold, active = update_stage2_blinker_pause(False, 15.0, False, True, False, hold, active, stage2_steer_enabled=True)
     assert (pause, hold, active) == (False, False, False)
 
-    # 4. Mid-turn safety abort (e.g. blindspot or >25 km/h while blinker ON) fails closed
-    pause, hold, active = update_stage2_blinker_pause(True, 45.0, False, True, True, False, False)
+    # 4. Mid-turn safety abort (e.g. blindspot or >30.6 km/h while blinker ON) fails closed
+    pause, hold, active = update_stage2_blinker_pause(True, 45.0, False, True, True, False, False, stage2_steer_enabled=True)
     assert (pause, hold, active) == (False, False, True)
-    pause, hold, active = update_stage2_blinker_pause(True, 50.0, False, True, False, hold, active)
+    pause, hold, active = update_stage2_blinker_pause(True, 50.0, False, True, False, hold, active, stage2_steer_enabled=True)
     assert (pause, hold, active) == (True, True, False)
+
+    # 5. Early high-speed straight approach (>30.6 km/h -> decelerating <=30.6 km/h) pauses WITHOUT permanent hold
+    pause, hold, active = update_stage2_blinker_pause(True, 2.0, False, True, False, False, False, stage2_steer_enabled=True)
+    assert (pause, hold, active) == (True, False, False)
+    pause, hold, active = update_stage2_blinker_pause(True, 3.0, False, True, True, hold, active, stage2_steer_enabled=True)
+    assert (pause, hold, active) == (False, False, True)
+
+    # 6. Early high-speed approach WITH driver override or wheel >35 deg DOES latch manual_hold
+    pause, hold, active = update_stage2_blinker_pause(True, 2.0, True, True, False, False, False, stage2_steer_enabled=True)
+    assert (pause, hold, active) == (True, True, False)
+    pause, hold, active = update_stage2_blinker_pause(True, 40.0, False, True, False, False, False, stage2_steer_enabled=True)
+    assert (pause, hold, active) == (True, True, False)
+
+  def test_is_stage2_driver_override_debounce_and_firm_torque(self):
+    ticks = 0
+    # Light 1.2 Nm touch (< 1.8 Nm) does NOT cancel for 1..14 ticks (< 0.15 s)
+    for step in range(1, STAGE2_OVERRIDE_HOLD_TICKS):
+      overridden, ticks = is_stage2_driver_override(True, 1.2, ticks)
+      assert overridden is False
+      assert ticks == step
+    # Sustained hold for 15th tick (0.15 s) yields cleanly
+    overridden, ticks = is_stage2_driver_override(True, 1.2, ticks)
+    assert overridden is True
+    assert ticks == STAGE2_OVERRIDE_HOLD_TICKS
+    # Releasing resets debounce counter immediately
+    overridden, ticks = is_stage2_driver_override(False, 0.2, ticks)
+    assert (overridden, ticks) == (False, 0)
+    # Firm torque >= 1.8 Nm yields on the very first tick in either sign
+    overridden, ticks = is_stage2_driver_override(True, STAGE2_OVERRIDE_TORQUE_NM, 0)
+    assert overridden is True
+    overridden, ticks = is_stage2_driver_override(False, -2.1, 0)
+    assert overridden is True

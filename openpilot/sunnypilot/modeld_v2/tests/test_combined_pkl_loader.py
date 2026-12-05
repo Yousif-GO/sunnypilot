@@ -286,3 +286,64 @@ class TestCrossArchetypeMismatch(OpenpilotTestCase):
     state = ModelState(cam_w=CAM_W, cam_h=CAM_H)
     assert type(state.constants) is ModelConstants, \
       "Wrong is_20hz should produce wrong constants class"
+
+
+class TestStage2DesireKeepalive(OpenpilotTestCase):
+  def test_default_off_only_pulses_on_rising_edge(self):
+    import numpy as np
+    turn_right = np.zeros(8, dtype=np.float32)
+    turn_right[2] = 1.0
+    prev = np.zeros(8, dtype=np.float32)
+    hold = 0
+
+    pulse, hold = modeld_module.compute_desire_pulse(turn_right, prev, stage2_desire_enabled=False, frames_since_pulse=hold)
+    assert pulse[2] == 1.0 and hold == 0
+    prev = turn_right.copy()
+    for _ in range(200):
+      pulse, hold = modeld_module.compute_desire_pulse(turn_right, prev, stage2_desire_enabled=False, frames_since_pulse=hold)
+      assert not np.any(pulse)
+      assert hold == 0
+
+  def test_opt_in_refreshes_turn_pulse_before_5s_expiry_and_skips_lane_change(self):
+    import numpy as np
+    repulse = modeld_module.STAGE2_DESIRE_REPULSE_FRAMES
+    assert repulse == 92
+
+    for idx in (1, 2):  # turnLeft, turnRight
+      cur = np.zeros(8, dtype=np.float32)
+      cur[idx] = 1.0
+      prev = np.zeros(8, dtype=np.float32)
+      hold = 0
+
+      # Frame 0 rising edge
+      pulse, hold = modeld_module.compute_desire_pulse(cur, prev, stage2_desire_enabled=True, frames_since_pulse=hold)
+      assert pulse[idx] == 1.0 and np.sum(pulse) == 1.0 and hold == 0
+      prev = cur.copy()
+
+      # Frames 1..91 stay quiet
+      for f in range(1, repulse):
+        pulse, hold = modeld_module.compute_desire_pulse(cur, prev, stage2_desire_enabled=True, frames_since_pulse=hold)
+        assert not np.any(pulse)
+        assert hold == f
+
+      # Frame 92 (4.6 s) emits 1-frame keepalive pulse and resets hold counter
+      pulse, hold = modeld_module.compute_desire_pulse(cur, prev, stage2_desire_enabled=True, frames_since_pulse=hold)
+      assert pulse[idx] == 1.0 and np.sum(pulse) == 1.0 and hold == 0
+
+      # Frame 184 emits second keepalive pulse cleanly
+      for _ in range(repulse - 1):
+        pulse, hold = modeld_module.compute_desire_pulse(cur, prev, stage2_desire_enabled=True, frames_since_pulse=hold)
+        assert not np.any(pulse)
+      pulse, hold = modeld_module.compute_desire_pulse(cur, prev, stage2_desire_enabled=True, frames_since_pulse=hold)
+      assert pulse[idx] == 1.0 and hold == 0
+
+    # Reset when blinker clears, and NEVER re-pulse laneChangeLeft/laneChangeRight (3/4)
+    lc = np.zeros(8, dtype=np.float32)
+    lc[3] = 1.0
+    prev = np.zeros(8, dtype=np.float32)
+    pulse, hold = modeld_module.compute_desire_pulse(lc, prev, stage2_desire_enabled=True, frames_since_pulse=50)
+    assert pulse[3] == 1.0 and hold == 0
+    prev = lc.copy()
+    for _ in range(150):
+      pulse, hold = modeld_module.compute_desire_pulse(lc, prev, stage2_desire_enabled=True, frames_since_pulse=hold)
+      assert not np.any(pulse) and hold == 0

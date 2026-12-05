@@ -13,7 +13,9 @@ from openpilot.common.params import Params
 TurnDirection = custom.ModelDataV2SP.TurnDirection
 
 LANE_CHANGE_SPEED_MIN = 20 * CV.MPH_TO_MS
-STAGE2_MAX_TURN_SPEED_MS = 6.95  # 25.0 km/h urban cornering cap matching Stage 2 Muscat training
+STAGE2_MAX_TURN_SPEED_MS = 8.50  # 30.6 km/h urban cornering cap (matches 19 mph LaneTurnValue, below 20 mph lane change)
+STAGE2_OVERRIDE_TORQUE_NM = 1.8  # Immediate driver override torque threshold (Tesla STEER_THRESHOLD is 1.0 Nm)
+STAGE2_OVERRIDE_HOLD_TICKS = 15  # 0.15 s @ 100 Hz sustained steeringPressed debounce for light wheel touches
 STAGE2_DESIRE_FLAG_PATH = "/data/media/0/muscat_stage2/enable_desire"
 STAGE2_STEER_FLAG_PATH = "/data/media/0/muscat_stage2/enable_steer"
 
@@ -58,11 +60,25 @@ def should_allow_stage2_turn_steer(stage2_steer_enabled: bool, lane_turn_desire_
   ) != TurnDirection.none
 
 
+def is_stage2_driver_override(steering_pressed: bool, steering_torque: float,
+                              prev_pressed_ticks: int,
+                              torque_thresh_nm: float = STAGE2_OVERRIDE_TORQUE_NM,
+                              hold_ticks: int = STAGE2_OVERRIDE_HOLD_TICKS) -> tuple[bool, int]:
+  """Debounce sub-1.8 Nm pre-corner touches while yielding immediately on firm torque or sustained hold."""
+  if abs(float(steering_torque)) >= torque_thresh_nm:
+    return True, max(int(prev_pressed_ticks) + 1, hold_ticks)
+  if steering_pressed:
+    ticks = int(prev_pressed_ticks) + 1
+    return ticks >= hold_ticks, ticks
+  return False, 0
+
+
 def update_stage2_blinker_pause(blinker_active: bool, steering_angle_deg: float,
                                 steering_pressed: bool, lat_ready: bool,
                                 stage2_turn_allowed: bool, prev_manual_hold: bool,
                                 prev_stage2_turn_active: bool,
-                                release_angle_deg: float = 35.0) -> tuple[bool, bool, bool]:
+                                release_angle_deg: float = 35.0,
+                                stage2_steer_enabled: bool = False) -> tuple[bool, bool, bool]:
   """Arbitrate blinker pause between manual turns and opt-in Stage 2 steering.
 
   Returns (blinker_pause, manual_hold, stage2_turn_active). Any driver override
@@ -83,6 +99,13 @@ def update_stage2_blinker_pause(blinker_active: bool, steering_angle_deg: float,
   if blinker_active:
     if stage2_turn_allowed:
       return False, False, True
+    # When Stage 2 steer is enabled and driver signals early while approaching straight
+    # (e.g. decelerating 36 -> 28 km/h), pause lateral without latching manual_hold so
+    # Stage 2 arms as soon as speed drops below cap. Still latch manual_hold on driver
+    # override, large manual steer angle, or mid-turn safety abort.
+    if (stage2_steer_enabled and not prev_stage2_turn_active and
+        not steering_pressed and abs(steering_angle_deg) <= release_angle_deg):
+      return True, False, False
     return True, True, False
 
   if prev_stage2_turn_active and abs(steering_angle_deg) > release_angle_deg:
