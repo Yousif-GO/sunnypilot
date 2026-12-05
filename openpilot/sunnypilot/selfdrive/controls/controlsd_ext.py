@@ -41,6 +41,14 @@ from openpilot.sunnypilot.selfdrive.controls.lib.map_turn_trajectory import (
   write_map_turn_hud_snapshot,
 )
 from openpilot.sunnypilot.selfdrive.controls.lib.osm_turn_planner import OsmTurnGeometry, OsmTurnPlanner
+from openpilot.sunnypilot.selfdrive.controls.lib.route_replay import (
+  RouteReplayCommand,
+  RouteReplayController,
+  RouteReplayObservation,
+  RouteReplayPhase,
+  write_replay_desire_snapshot,
+  write_replay_hud_snapshot,
+)
 from openpilot.sunnypilot.selfdrive.controls.lib.turn_confirm_controller import (
   TESLA_UI_WARNING_ADDR,
   TESLA_UI_WARNING_CHECKSUM_BASE,
@@ -99,6 +107,14 @@ class ControlsExt(ModelStateBase):
     self._map_prev_way_id: int | None = None
     self._map_hud_last_t = -math.inf
     self._map_hud_was_active = False
+
+    # GPS + SE(2) + Desire Commute Route Replay
+    self.route_replay = RouteReplayController()
+    self._prev_route_replay_phase = RouteReplayPhase.OFF
+    self._route_replay_hud_last_t = -math.inf
+    self._route_replay_hud_was_active = False
+    self._route_replay_desire_last_t = -math.inf
+    self._route_replay_last_desire = custom.ModelDataV2SP.TurnDirection.none
 
     cloudlog.info("controlsd_ext is waiting for CarParamsSP")
     self.CP_SP = messaging.log_from_bytes(params.get("CarParamsSP", block=True), custom.CarParamsSP)
@@ -231,8 +247,8 @@ class ControlsExt(ModelStateBase):
     return _at_5m(re[0]), _at_5m(re[1]), float(stds[0]), float(stds[1])
 
   @staticmethod
-  def _vision_ego_lane_offset(model_v2) -> float:
-    """Estimate ego lateral offset from its current real lane center (+right) at x=0."""
+  def _vision_ego_lane_offset_opt(model_v2) -> float | None:
+    """Estimate ego lateral offset from its current real lane center (+right) at x=0, or None if unclear."""
     try:
       lls = model_v2.laneLines
       probs = model_v2.laneLineProbs
@@ -244,7 +260,21 @@ class ControlsExt(ModelStateBase):
             return -center_y
     except Exception:
       pass
-    return 0.0
+    return None
+
+  @classmethod
+  def _vision_ego_lane_offset(cls, model_v2) -> float:
+    off = cls._vision_ego_lane_offset_opt(model_v2)
+    return 0.0 if off is None else off
+
+  @staticmethod
+  def _yaw_rate_rad_s(CS, current_curvature: float, calibrated_pose) -> float:
+    yaw_rate = float(CS.vEgo * current_curvature)
+    if calibrated_pose is not None:
+      imu_yaw = float(calibrated_pose.angular_velocity.yaw)
+      if math.isfinite(imu_yaw):
+        return imu_yaw
+    return yaw_rate
 
   def _update_fused_rear_pose(self, dt: float, v_ego: float, yaw_rate_rad_s: float) -> tuple[float, float, float, bool]:
     """Maintain smooth 100 Hz rear-axle (lat, lon, heading_deg) from 20 Hz gpsLocationSP + IMU."""
@@ -424,6 +454,92 @@ class ControlsExt(ModelStateBase):
         f"v={CS.vEgo * 3.6:.1f}kph{key_tag}"
       )
       self._prev_map_turn_phase = cmd.phase
+    return cmd
+
+  def _publish_route_replay_hud(self, cmd: RouteReplayCommand, now: float) -> None:
+    active = cmd.phase != RouteReplayPhase.OFF
+    if not active and not self._route_replay_hud_was_active:
+      return
+    phase_changed = cmd.phase != self._prev_route_replay_phase
+    if not phase_changed and (now - self._route_replay_hud_last_t) < 0.10:
+      return
+    self._route_replay_hud_last_t = now
+    self._route_replay_hud_was_active = active
+    payload = {
+      "t": round(now, 3),
+      "phase": cmd.phase.name,
+      "mode": cmd.mode,
+      "side": cmd.side.name,
+      "dist_m": round(cmd.dist_to_entry_m, 1),
+      "cte_m": round(cmd.cte_m, 2),
+      "bias_m": round(cmd.lat_bias_m, 2),
+      "turn_id": int(cmd.turn_id),
+      "rec_dist_m": round(cmd.rec_distance_m, 0),
+      "rec_turns": int(cmd.rec_turns),
+      "route_name": cmd.route_name,
+      "pts": [[p[0], p[1]] for p in cmd.hud_ego_pts[:45]] if active else [],
+    }
+    write_replay_hud_snapshot(payload)
+
+  def update_route_replay(self, sm: messaging.SubMaster, dt: float, lat_ready: bool,
+                          current_curvature: float, calibrated_pose,
+                          driver_override: bool) -> RouteReplayCommand:
+    """100 Hz GPS + SE(2) + Desire Commute Route Record/Replay."""
+    CS = sm['carState']
+    model_v2 = sm['modelV2']
+    model_valid = bool(sm.alive['modelV2'] and sm.valid['modelV2'])
+    now = time.monotonic()
+
+    st = self.route_replay.sync_state_from_disk(now)
+    yaw_rate_rad_s = self._yaw_rate_rad_s(CS, current_curvature, calibrated_pose)
+    rear_lat, rear_lon, heading_deg, pose_valid = self._update_fused_rear_pose(dt, float(CS.vEgo), yaw_rate_rad_s)
+    le_y5, re_y5, le_std, re_std = self._road_edge_y_at_5m(model_v2)
+
+    obs = RouteReplayObservation(
+      dt=dt,
+      mode=str(st.get("mode", "off")),
+      lat_ready=bool(lat_ready),
+      v_ego=float(CS.vEgo),
+      yaw_rate_rad_s=yaw_rate_rad_s,
+      current_curvature=float(current_curvature),
+      steering_angle_deg=float(CS.steeringAngleDeg),
+      left_blinker=bool(CS.leftBlinker),
+      right_blinker=bool(CS.rightBlinker),
+      left_blindspot=bool(CS.leftBlindspot),
+      right_blindspot=bool(CS.rightBlindspot),
+      driver_override=bool(driver_override),
+      model_curvature=float(model_v2.action.desiredCurvature),
+      model_valid=model_valid,
+      rear_lat=rear_lat,
+      rear_lon=rear_lon,
+      heading_deg=heading_deg,
+      hacc_m=float(self._pose_hacc),
+      gps_fused=bool(self._pose_fused),
+      pose_valid=pose_valid,
+      lane_y0_m=self._vision_ego_lane_offset_opt(model_v2) if model_valid else None,
+      left_road_edge_y5=le_y5,
+      right_road_edge_y5=re_y5,
+      left_road_edge_std=le_std,
+      right_road_edge_std=re_std,
+    )
+    cmd = self.route_replay.step(obs)
+    self._publish_route_replay_hud(cmd, now)
+
+    des_active = cmd.desire_dir != custom.ModelDataV2SP.TurnDirection.none
+    if des_active != (self._route_replay_last_desire != custom.ModelDataV2SP.TurnDirection.none) or (
+        des_active and (cmd.desire_dir != self._route_replay_last_desire or (now - self._route_replay_desire_last_t) >= 0.20)):
+      write_replay_desire_snapshot(cmd.desire_dir, des_active, now=now)
+      self._route_replay_last_desire = cmd.desire_dir
+      self._route_replay_desire_last_t = now
+
+    if cmd.phase != self._prev_route_replay_phase:
+      cloudlog.info(
+        f"route_replay: {self._prev_route_replay_phase.name} -> {cmd.phase.name} "
+        f"[mode={cmd.mode} side={cmd.side.name}] ({cmd.reason}) turn={cmd.turn_id} "
+        f"dist={cmd.dist_to_entry_m:.1f}m cte={cmd.cte_m:+.2f}m bias={cmd.lat_bias_m:+.2f}m "
+        f"yaw={cmd.total_yaw_deg:.1f}deg v={CS.vEgo * 3.6:.1f}kph"
+      )
+      self._prev_route_replay_phase = cmd.phase
     return cmd
 
   def update_turn_confirm(self, sm: messaging.SubMaster, dt: float, lat_ready: bool,

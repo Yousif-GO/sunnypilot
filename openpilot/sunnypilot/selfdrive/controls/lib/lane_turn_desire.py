@@ -9,6 +9,10 @@ from openpilot.cereal import custom
 
 from openpilot.common.constants import CV
 from openpilot.common.params import Params
+from openpilot.sunnypilot.selfdrive.controls.lib.route_replay import (
+  ROUTE_REPLAY_DESIRE_PATH,
+  read_replay_desire_direction,
+)
 
 TurnDirection = custom.ModelDataV2SP.TurnDirection
 
@@ -156,7 +160,7 @@ def is_right_turn_authorized(enabled: bool, lane_turn_value_ms: float,
 
 
 class LaneTurnController:
-  def __init__(self, desire_helper):
+  def __init__(self, desire_helper, replay_desire_path=ROUTE_REPLAY_DESIRE_PATH):
     self.DH = desire_helper
     self.turn_direction = TurnDirection.none
     self.params = Params()
@@ -164,6 +168,7 @@ class LaneTurnController:
     self.param_read_counter = 0
     self.enabled = self.params.get_bool("LaneTurnDesire")
     self.stage2_desire_enabled = is_stage2_desire_enabled()
+    self._replay_desire_path = replay_desire_path
 
   def read_params(self):
     self.enabled = self.params.get_bool("LaneTurnDesire")
@@ -176,6 +181,17 @@ class LaneTurnController:
     self.param_read_counter += 1
 
   def update_lane_turn(self, blindspot_left: bool, blindspot_right: bool, left_blinker: bool, right_blinker: bool, v_ego: float) -> None:
+    # Route Replay Desire override (works for recorded commutes even in auto mode without blinker)
+    replay_dir = read_replay_desire_direction(self._replay_desire_path)
+    if replay_dir != TurnDirection.none:
+      bsm_blocked = (replay_dir == TurnDirection.turnRight and blindspot_right) or (
+        replay_dir == TurnDirection.turnLeft and blindspot_left
+      )
+      max_speed_ms = min(float(self.lane_turn_value), STAGE2_MAX_TURN_SPEED_MS)
+      if not bsm_blocked and 0.0 <= float(v_ego) < max_speed_ms:
+        self.turn_direction = replay_dir
+        return
+
     # custom-c4: Default OFF keeps modeld / modeld_v2 in uncontaminated Desire.none.
     # Only emits TurnDirection.turnLeft/turnRight when MUSCAT_STAGE2_DESIRE=1 or flag file exists.
     if not self.enabled:
@@ -187,6 +203,6 @@ class LaneTurnController:
     )
 
   def get_turn_direction(self):
-    if not self.enabled:
-      return TurnDirection.none
-    return self.turn_direction
+    if self.turn_direction != TurnDirection.none and (self.enabled or read_replay_desire_direction(self._replay_desire_path) != TurnDirection.none):
+      return self.turn_direction
+    return TurnDirection.none

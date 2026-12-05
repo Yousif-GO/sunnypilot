@@ -28,6 +28,7 @@ from openpilot.sunnypilot.selfdrive.controls.lib.lane_turn_desire import (
   should_allow_stage2_turn_steer,
   update_stage2_blinker_pause,
 )
+from openpilot.sunnypilot.selfdrive.controls.lib.route_replay import RouteReplayPhase
 
 State = log.SelfdriveState.OpenpilotState
 LaneChangeState = log.LaneChangeState
@@ -139,7 +140,11 @@ class Controls(ControlsExt):
       float(CS.vEgo),
       model_valid,
     )
-    if self.stage2_steer_enabled and (blinker_active or self._stage2_turn_active):
+    replay_in_turn = self.route_replay.is_active_mode() and self.route_replay.phase in (
+      RouteReplayPhase.APPROACH, RouteReplayPhase.TRACKING,
+    )
+    if (self.stage2_steer_enabled or self.route_replay.is_active_mode()) and (
+        blinker_active or self._stage2_turn_active or replay_in_turn):
       stage2_steering_pressed, self._stage2_override_ticks = is_stage2_driver_override(
         bool(CS.steeringPressed),
         float(CS.steeringTorque),
@@ -148,7 +153,12 @@ class Controls(ControlsExt):
     else:
       self._stage2_override_ticks = 0
       stage2_steering_pressed = bool(CS.steeringPressed)
-    _lat_active = self.get_lat_active(self.sm, ignore_blinker=stage2_turn_allowed)
+    lat_mads_ready = self.get_lat_active(self.sm, ignore_blinker=True)
+    replay_cmd = self.update_route_replay(
+      self.sm, DT_CTRL, bool(lat_mads_ready), self.curvature, self.calibrated_pose, stage2_steering_pressed,
+    )
+    ignore_blinker = bool(stage2_turn_allowed or replay_cmd.hold_blinker_lat)
+    _lat_active = self.get_lat_active(self.sm, ignore_blinker=ignore_blinker)
     blinker_pause, self._blinker_manual_turn_hold, self._stage2_turn_active = update_stage2_blinker_pause(
       blinker_active=blinker_active,
       steering_angle_deg=float(CS.steeringAngleDeg),
@@ -159,6 +169,8 @@ class Controls(ControlsExt):
       prev_stage2_turn_active=self._stage2_turn_active,
       stage2_steer_enabled=self.stage2_steer_enabled,
     )
+    if replay_cmd.override_active or (replay_cmd.hold_blinker_lat and not self._blinker_manual_turn_hold):
+      blinker_pause = False
     CC.latActive = _lat_active and not CS.steerFaultTemporary and not CS.steerFaultPermanent and \
                    not blinker_pause and (not standstill or self.CP.steerAtStandstill)
     # custom-c4: lateral-only mode — disengage longitudinal control so the driver always controls throttle/brake
@@ -183,7 +195,9 @@ class Controls(ControlsExt):
 
     # Steering PID loop and lateral MPC
     # Reset desired curvature to current to avoid violating the limits on engage
-    if self.sm.valid['lateralManeuverPlan']:
+    if replay_cmd.override_active and CC.latActive:
+      new_desired_curvature = replay_cmd.desired_curvature
+    elif self.sm.valid['lateralManeuverPlan']:
       new_desired_curvature = self.sm['lateralManeuverPlan'].desiredCurvature if CC.latActive else self.curvature
     else:
       new_desired_curvature = model_v2.action.desiredCurvature if CC.latActive else self.curvature

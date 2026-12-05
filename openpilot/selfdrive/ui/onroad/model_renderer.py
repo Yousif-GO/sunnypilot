@@ -126,6 +126,8 @@ class ModelRenderer(Widget, ChevronMetrics, ModelRendererSP):
     self.blendful.draw(self._rect)
     self.map_turn_hud.update(self)
     self.map_turn_hud.draw(self._rect)
+    self.route_replay_hud.update(self)
+    self.route_replay_hud.draw(self._rect)
 
     if render_lead_indicator and radar_state:
       self._draw_lead_indicator()

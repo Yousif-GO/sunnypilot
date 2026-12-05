@@ -143,6 +143,10 @@ class ModelRenderer(Widget, ModelRendererSP):
       self._draw_path()
       self.blendful.draw(self._rect)
 
+    # Always draw Route Replay pill/ribbon when recording, shadow, or active replay
+    self.route_replay_hud.update(self)
+    self.route_replay_hud.draw(self._rect)
+
     if render_lead_indicator:
       self._update_leads(sm)
       self._draw_lead_indicator()
