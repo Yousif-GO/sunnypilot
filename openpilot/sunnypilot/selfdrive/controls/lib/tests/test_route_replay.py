@@ -42,7 +42,9 @@ from openpilot.sunnypilot.selfdrive.controls.lib.route_replay_vision import (
   compress_vision_hidden_state,
   cosine_similarity_int8,
   match_vision_keyframes,
+  match_vision_sequence,
   read_replay_vision_fp,
+  vision_bank_contrast,
 )
 
 TurnDirection = custom.ModelDataV2SP.TurnDirection
@@ -639,6 +641,156 @@ class TestRouteReplaySystem(unittest.TestCase):
       assert ctrl.get_turn_direction() == TurnDirection.none
       ctrl.update_lane_turn(blindspot_left=False, blindspot_right=False, left_blinker=False, right_blinker=False, v_ego=9.0)
       assert ctrl.get_turn_direction() == TurnDirection.none
+
+  def test_drive_0000029e_regressions_entry_smoothness_edge_freeze_seq_vision_loop_wrap(self):
+    # 1. Lateral road-edge bias freezes at s_rel <= -8 m before corner curb flare (no +0.4..0.6 m inflation)
+    raw = _simulate_commute_samples(self.REF_LAT, self.REF_LON, include_vision=True)
+    route = build_recorded_route(raw, name="home -> work")
+    assert route is not None and len(route.turns) == 2
+    t0 = route.turns[0]
+    assert t0.approach_edge_side_y5_m is not None
+    # Strip lane_y0 & vision keys so edge-based lateral freeze and no-false-lon-bias are isolated cleanly
+    t0_edge_only = type(t0)(**{
+      **t0.__dict__,
+      "approach_lane_y0_m": None,
+      "approach_edge_side_y5_m": 3.2,
+      "approach_vis_s": (),
+      "approach_vis_fps": (),
+      "approach_edge_s": (),
+      "approach_edge_delta": (),
+    })
+    route_edge = type(route)(**{**route.__dict__, "turns": (t0_edge_only, route.turns[1])})
+
+    with tempfile.TemporaryDirectory() as tmp:
+      ctrl = RouteReplayController(routes_dir=Path(tmp) / "routes", state_path=Path(tmp) / "state.json", async_io=False)
+      ctrl.mode = "shadow"
+      ctrl.set_route(route_edge)
+      # Approach with +0.80 m right GPS drift; right curb sits at 3.2 m up to -8 m then flares to 5.0 m in -7.5..-1 m
+      lat_bias_at_minus8 = 0.0
+      lat_bias_near_entry = 0.0
+      for k in range(120):
+        s_true = -24.0 + 0.19 * k  # -24.0 -> -1.4 m at ~9.5 m/s (dt=0.02s)
+        if s_true > -1.0:
+          break
+        re_y5 = 3.2 if s_true <= -8.0 else (3.2 + 1.8 * min(1.0, (s_true + 8.0) / 6.0))
+        lat_k, lon_k = enu_to_latlon(0.80, s_true, t0.anchor_lat, t0.anchor_lon)
+        cmd = ctrl.step(RouteReplayObservation(
+          dt=0.02, mode="shadow", lat_ready=True, v_ego=9.5,
+          yaw_rate_rad_s=0.0, current_curvature=0.0, steering_angle_deg=0.0,
+          left_blinker=False, right_blinker=False,
+          left_blindspot=False, right_blindspot=False,
+          driver_override=False, model_curvature=0.0, model_valid=True,
+          rear_lat=lat_k, rear_lon=lon_k, heading_deg=t0.in_heading_deg,
+          hacc_m=0.35, gps_fused=True, pose_valid=True,
+          lane_y0_m=None, left_road_edge_y5=-3.5, right_road_edge_y5=re_y5,
+          left_road_edge_std=0.5, right_road_edge_std=0.5,
+        ))
+        if s_true <= -8.0:
+          lat_bias_at_minus8 = cmd.lat_bias_m
+        lat_bias_near_entry = cmd.lat_bias_m
+      assert abs(lat_bias_at_minus8 - 0.80) < 0.12, lat_bias_at_minus8
+      assert abs(lat_bias_near_entry - 0.80) < 0.12, (lat_bias_at_minus8, lat_bias_near_entry)
+
+    # 2. Low-contrast residential vision sequence abstains; high-contrast sequence recovers +2.0 m shift
+    base_vec = np.cos(np.arange(256, dtype=np.float32) * 0.31)
+    delta_vec = np.sin(np.arange(256, dtype=np.float32) * 0.47)
+    rec_s = [float(x) for x in range(-23, -1)]
+    low_fps = []
+    for s in rec_s:
+      vec = base_vec + 0.03 * (s + 12.0) * delta_vec
+      fp = compress_vision_hidden_state(vec)
+      assert fp is not None
+      low_fps.append(fp)
+    assert vision_bank_contrast(rec_s, low_fps) < 0.16
+    assert match_vision_sequence(rec_s[2:14], low_fps[2:14], rec_s, low_fps) == (None, 0.0)
+
+    # High-contrast spatial sequence with GPS +2.0 m ahead of true position -> recovers ~ +2.0 m
+    ae, an = latlon_to_enu(t0.anchor_lat, t0.anchor_lon, self.REF_LAT, self.REF_LON)
+    hi_fps = [_spatial_vision_fp(ae, an + s) for s in rec_s]
+    live_s_shifted = [s + 2.0 for s in range(-19, -5)]
+    live_fps = [_spatial_vision_fp(ae, an + (ls - 2.0)) for ls in live_s_shifted]
+    seq_shift, seq_sim = match_vision_sequence(live_s_shifted, live_fps, rec_s, hi_fps)
+    assert seq_shift is not None and abs(seq_shift - 2.0) < 0.25 and seq_sim > 0.90, (seq_shift, seq_sim)
+
+    # 3. Entry curvature stays smooth with +0.85 m lateral entry offset (no -270/-290 deg slam or 0-kappa pump)
+    with tempfile.TemporaryDirectory() as tmp:
+      ctrl = RouteReplayController(routes_dir=Path(tmp) / "routes", state_path=Path(tmp) / "state.json", async_io=False)
+      ctrl.mode = "auto"
+      ctrl.set_route(route)
+      # Start at entry with 0.85 m right offset relative to anchor -> pure auto TRACKING over first 2.0 s
+      e_off = 0.85
+      n_pos = 0.0
+      hdg = math.radians(t0.in_heading_deg)
+      k_act = 0.0
+      k_cmds: list[float] = []
+      for _ in range(100):
+        lat_k, lon_k = enu_to_latlon(e_off, n_pos, t0.anchor_lat, t0.anchor_lon)
+        cmd = ctrl.step(RouteReplayObservation(
+          dt=0.02, mode="auto", lat_ready=True, v_ego=4.0,
+          yaw_rate_rad_s=4.0 * k_act, current_curvature=k_act,
+          steering_angle_deg=-k_act * 2200.0,
+          left_blinker=False, right_blinker=True,
+          left_blindspot=False, right_blindspot=False,
+          driver_override=False, model_curvature=0.01, model_valid=True,
+          rear_lat=lat_k, rear_lon=lon_k, heading_deg=math.degrees(hdg) % 360.0,
+          hacc_m=0.35, gps_fused=True, pose_valid=True,
+        ))
+        if cmd.phase == RouteReplayPhase.TRACKING:
+          k_cmds.append(cmd.desired_curvature)
+          k_act += (0.02 / 0.30) * (1.14 * cmd.desired_curvature - k_act)
+        mid = hdg + 0.5 * 4.0 * k_act * 0.02
+        e_off += 4.0 * math.sin(mid) * 0.02
+        n_pos += 4.0 * math.cos(mid) * 0.02
+        hdg = (hdg + 4.0 * k_act * 0.02) % (2.0 * math.pi)
+      assert len(k_cmds) >= 50
+      assert max(k_cmds[:30]) <= 0.095, f"Initial entry slammed too hard: {max(k_cmds[:30]):.4f}"
+      assert max(k_cmds) <= max(t0.pts_kappa) + 0.025, f"Curvature overshot recorded turn: {max(k_cmds):.4f} vs {max(t0.pts_kappa):.4f}"
+      assert min(k_cmds[10:]) > 0.008, f"Unwound mid-turn: {min(k_cmds[10:]):.4f}"
+
+    # 4. refine_turn_from_pass syncs s_route_entry along anchor shift & match_pose wraps cleanly around closed loop
+    samples_ref = [
+      {
+        "phase": "APPROACH",
+        "heading_deg": t0.in_heading_deg,
+        "hacc_m": 0.4,
+        "shift_e": 0.0,
+        "shift_n": +1.6,
+        "s_rel_cal": -12.0 + 0.5 * k,
+        "edge_side_y5_m": 3.2,
+        "edge_std": 0.5,
+      }
+      for k in range(15)
+    ] + [
+      {
+        "phase": "TRACKING",
+        "heading_deg": t0.in_heading_deg + 9.0 * k,
+        "hacc_m": 0.4,
+        "track_err_e": 0.0,
+        "track_err_n": +1.6,
+      }
+      for k in range(11)
+    ]
+    refined = refine_turn_from_pass(t0, samples_ref)
+    assert refined is not None
+    assert (refined.s_route_entry - t0.s_route_entry) > 0.70, (refined.s_route_entry, t0.s_route_entry)
+
+    # Closed Northbound loop segment: end coincides with start -> match_pose wraps without global fallback
+    loop_n = [float(i) for i in range(80)]
+    loop_pts_e = tuple(0.0 for _ in loop_n)
+    loop_pts_n = tuple(loop_n)
+    loop_ll = [enu_to_latlon(e_, n_, self.REF_LAT, self.REF_LON) for e_, n_ in zip(loop_pts_e, loop_pts_n)]
+    loop_route = RecordedRoute(
+      version=2, route_id="loop", name="loop", created_at=0.0, total_distance_m=79.0,
+      origin_lat=self.REF_LAT, origin_lon=self.REF_LON,
+      pts_lat=tuple(p[0] for p in loop_ll), pts_lon=tuple(p[1] for p in loop_ll),
+      pts_e=loop_pts_e, pts_n=loop_pts_n, pts_s=tuple(loop_n),
+      pts_hdg_deg=tuple(0.0 for _ in loop_n), pts_kappa=tuple(0.0 for _ in loop_n),
+      pts_v_ms=tuple(5.0 for _ in loop_n), turns=(),
+    )
+    # Near end of route (prev_idx=77) with ego wrapping back to n=1.5 m -> wraps cleanly to idx < 10
+    w_lat, w_lon = enu_to_latlon(0.0, 1.5, self.REF_LAT, self.REF_LON)
+    m_wrap = loop_route.match_pose(w_lat, w_lon, 0.0, prev_idx=77, allow_global_fallback=False)
+    assert m_wrap is not None and m_wrap[0] < 10 and abs(m_wrap[1] - 1.5) < 0.25, m_wrap
 
 
 if __name__ == "__main__":

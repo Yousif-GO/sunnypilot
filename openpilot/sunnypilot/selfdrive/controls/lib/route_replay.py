@@ -40,6 +40,7 @@ from openpilot.sunnypilot.selfdrive.controls.lib.route_replay_vision import (
   average_vision_fps,
   match_edge_opening_profile,
   match_vision_keyframes,
+  match_vision_sequence,
 )
 
 TurnDirection = custom.ModelDataV2SP.TurnDirection
@@ -618,6 +619,10 @@ class RecordedRoute:
       lo = max(0, prev_idx - 12)
       hi = min(n - 1, prev_idx + 55)
       res = _search_range(lo, hi)
+      if prev_idx >= n - 60 and (res is None or res[0] >= n - 5):
+        wrap_res = _search_range(0, min(n - 1, 250))
+        if wrap_res is not None and (res is None or wrap_res[1] < res[1]):
+          res = wrap_res
       if res is None and allow_global_fallback:
         res = _search_range(0, n - 1)
     else:
@@ -820,12 +825,13 @@ def build_recorded_route(
         ly = filtered[k].get("lane_y0_m")
         if ly is not None and math.isfinite(float(ly)) and abs(float(ly)) <= 1.2:
           lane_vals.append(float(ly))
-        if side == 1:
-          ey, estd = filtered[k].get("right_edge_y5"), filtered[k].get("right_edge_std")
-        else:
-          ey, estd = filtered[k].get("left_edge_y5"), filtered[k].get("left_edge_std")
-        if ey is not None and estd is not None and math.isfinite(float(ey)) and math.isfinite(float(estd)) and float(estd) < 1.5:
-          edge_vals.append(float(ey))
+        if sf <= (s_entry - 8.0):
+          if side == 1:
+            ey, estd = filtered[k].get("right_edge_y5"), filtered[k].get("right_edge_std")
+          else:
+            ey, estd = filtered[k].get("left_edge_y5"), filtered[k].get("left_edge_std")
+          if ey is not None and estd is not None and math.isfinite(float(ey)) and math.isfinite(float(estd)) and float(estd) < 1.5:
+            edge_vals.append(float(ey))
 
     app_lane_y0 = _median_or_none(lane_vals)
     app_edge_y5 = _median_or_none(edge_vals)
@@ -1087,7 +1093,7 @@ class RouteReplayConfig:
   max_route_dist_m: float = 15.0
   max_route_hdg_deg: float = 35.0
   approach_lookahead_m: float = 35.0
-  entry_lead_m: float = 0.5
+  entry_lead_m: float = 1.0
   desire_lookahead_m: float = 28.0
 
   v_approach_max_ms: float = 8.5      # 30.6 km/h
@@ -1098,36 +1104,39 @@ class RouteReplayConfig:
   # Online 2D GNSS lateral + longitudinal camera calibration during straight approach
   max_lat_bias_m: float = 3.5
   bias_alpha: float = 0.08
-  max_lon_bias_m: float = 3.5
+  max_lon_bias_m: float = 3.0
   lon_bias_alpha: float = 0.14
   lon_bias_max_step_m: float = 0.35
   vision_search_window_m: float = 5.0
   vision_min_sim: float = 0.72
   vision_min_margin: float = 0.05
+  vision_min_bank_contrast: float = 0.16
+  vision_seq_min_margin: float = 0.04
 
   # Bounded complementary GNSS fusion during anchor-locked SE(2) TRACKING
   max_gnss_corr_hacc_m: float = 1.2
   max_gnss_corr_jump_m: float = 1.5
   gnss_corr_gain: float = 0.35
 
-  # Pure-Pursuit + Feedforward + Stanley tracking gains (with anti-corner-cutting entry blend)
-  pp_min_lookahead_m: float = 3.0
+  # Pure-Pursuit + Feedforward + Stanley tracking gains (with smooth entry blend)
+  pp_min_lookahead_m: float = 4.2
   pp_lookahead_gain_s: float = 0.30
-  pp_max_lookahead_m: float = 6.5
-  entry_pp_blend_m: float = 3.5
-  entry_ff_weight: float = 0.65
+  pp_max_lookahead_m: float = 7.5
+  entry_pp_blend_m: float = 4.5
+  entry_ff_weight: float = 0.78
   ff_preview_m: float = 1.0
-  ff_weight: float = 0.50
+  ff_weight: float = 0.62
   steer_gain_ff_comp: float = 1.10
-  stanley_k_theta: float = 0.14
-  stanley_k_cte: float = 0.055
+  stanley_k_theta: float = 0.07
+  stanley_k_cte: float = 0.035
+  entry_fb_cap: float = 0.050
 
   # Kinematic, curb-guard, and abort limits
   max_kappa_right: float = 0.24
   max_kappa_left: float = 0.21
   max_lat_accel_ms2: float = 2.4
-  entry_slew_rate: float = 0.30
-  unwind_slew_rate: float = 0.45
+  entry_slew_rate: float = 0.16
+  unwind_slew_rate: float = 0.24
   max_offpath_m: float = 3.5
   max_tracking_time_s: float = 30.0
   release_angle_deg: float = 35.0
@@ -1302,7 +1311,21 @@ def calibrate_route_se2_graph(
       updated_turns.append(turn)
       continue
     new_lat, new_lon = enu_to_latlon(de, dn, turn.anchor_lat, turn.anchor_lon)
-    updated_turns.append(replace(turn, anchor_lat=new_lat, anchor_lon=new_lon))
+    in_rad = math.radians(turn.in_heading_deg)
+    ds_lon = de * math.sin(in_rad) + dn * math.cos(in_rad)
+    s_start = max(0.0, turn.s_route_start + ds_lon)
+    s_entry = max(s_start, turn.s_route_entry + ds_lon)
+    s_exit = max(s_entry + 1.0, turn.s_route_exit + ds_lon)
+    s_end = max(s_exit, turn.s_route_end + ds_lon)
+    updated_turns.append(replace(
+      turn,
+      anchor_lat=new_lat,
+      anchor_lon=new_lon,
+      s_route_start=s_start,
+      s_route_entry=s_entry,
+      s_route_exit=s_exit,
+      s_route_end=s_end,
+    ))
 
   return replace(route, turns=tuple(updated_turns))
 
@@ -1350,9 +1373,16 @@ def refine_turn_from_pass(
 
   new_passes = min(turn.cal_passes + 1, 999)
   w = 1.0 / float(min(new_passes, 8))
-  new_lat, new_lon = enu_to_latlon(w * de_raw, w * dn_raw, turn.anchor_lat, turn.anchor_lon)
+  de_step, dn_step = w * de_raw, w * dn_raw
+  new_lat, new_lon = enu_to_latlon(de_step, dn_step, turn.anchor_lat, turn.anchor_lon)
+  in_rad = math.radians(turn.in_heading_deg)
+  ds_lon = de_step * math.sin(in_rad) + dn_step * math.cos(in_rad)
+  s_start = max(0.0, turn.s_route_start + ds_lon)
+  s_entry = max(s_start, turn.s_route_entry + ds_lon)
+  s_exit = max(s_entry + 1.0, turn.s_route_exit + ds_lon)
+  s_end = max(s_exit, turn.s_route_end + ds_lon)
 
-  # Refine vision lane center & side road-edge approach baselines when valid on approach
+  # Refine vision lane center & side road-edge approach baselines when valid on straight approach
   app_lanes = [float(s["lane_y0_m"]) for s in pass_samples
                if s.get("phase") == "APPROACH" and s.get("lane_y0_m") is not None and abs(float(s["lane_y0_m"])) <= 1.2]
   new_lane_y0 = turn.approach_lane_y0_m
@@ -1361,7 +1391,10 @@ def refine_turn_from_pass(
     new_lane_y0 = med_lane if new_lane_y0 is None else ((1.0 - w) * new_lane_y0 + w * med_lane)
 
   app_edges = [float(s["edge_side_y5_m"]) for s in pass_samples
-               if s.get("phase") == "APPROACH" and s.get("edge_side_y5_m") is not None and float(s.get("edge_std", 99.0)) < 1.5]
+               if s.get("phase") == "APPROACH"
+               and s.get("edge_side_y5_m") is not None
+               and float(s.get("edge_std", 99.0)) < 1.5
+               and float(s.get("s_rel_cal", -99.0)) <= -8.0]
   new_edge_y5 = turn.approach_edge_side_y5_m
   if app_edges:
     med_edge = sorted(app_edges)[len(app_edges) // 2]
@@ -1384,6 +1417,10 @@ def refine_turn_from_pass(
 
   return replace(
     turn,
+    s_route_start=s_start,
+    s_route_entry=s_entry,
+    s_route_exit=s_exit,
+    s_route_end=s_end,
     anchor_lat=new_lat,
     anchor_lon=new_lon,
     approach_lane_y0_m=new_lane_y0,
@@ -1438,6 +1475,8 @@ class RouteReplayController:
     self._last_hud_pts: tuple[tuple[float, float], ...] = ()
     self._last_saved_callback = None
 
+    self._app_vis_s_hist: list[float] = []
+    self._app_vis_fp_hist: list[tuple[int, ...]] = []
     self._app_edge_s_hist: list[float] = []
     self._app_edge_delta_hist: list[float] = []
     self._pass_buf: list[dict[str, Any]] = []
@@ -1480,6 +1519,8 @@ class RouteReplayController:
     self._total_yaw_deg = 0.0
     self._hud_pts_s = 0.0
     self._last_hud_pts = ()
+    self._app_vis_s_hist.clear()
+    self._app_vis_fp_hist.clear()
     self._app_edge_s_hist.clear()
     self._app_edge_delta_hist.clear()
     self._pass_buf.clear()
@@ -1610,35 +1651,47 @@ class RouteReplayController:
     if abs(wrap_deg(obs.heading_deg - turn.in_heading_deg)) > 12.0 or abs(obs.current_curvature) > 0.018:
       return
 
-    # 1. Online lateral drift cancellation (camera lane center -> same-side road edge)
+    # 1. Online lateral drift cancellation (camera lane center -> straight-approach same-side road edge)
     e_gps = ego_e * math.cos(in_rad) - ego_n * math.sin(in_rad)
     e_vis: float | None = None
-    if obs.lane_y0_m is not None and turn.approach_lane_y0_m is not None:
+    if obs.lane_y0_m is not None and turn.approach_lane_y0_m is not None and s_rel_gps <= -4.0:
       e_vis = obs.lane_y0_m - turn.approach_lane_y0_m
-    elif turn.approach_edge_side_y5_m is not None:
+    elif turn.approach_edge_side_y5_m is not None and s_rel_gps <= -8.0:
       if turn.side == 1 and obs.right_road_edge_std < 1.5:
         e_vis = turn.approach_edge_side_y5_m - obs.right_road_edge_y5
       elif turn.side == -1 and obs.left_road_edge_std < 1.5:
         e_vis = turn.approach_edge_side_y5_m - obs.left_road_edge_y5
-    if e_vis is None:
-      e_vis = 0.0
-    e_vis = _clamp(e_vis, -1.2, 1.2)
-    raw_bias = _clamp(e_gps - e_vis, -cfg.max_lat_bias_m, cfg.max_lat_bias_m)
-    a = cfg.bias_alpha
-    self._lat_bias_m = (1.0 - a) * self._lat_bias_m + a * raw_bias
+    if e_vis is not None:
+      e_vis = _clamp(e_vis, -1.2, 1.2)
+      raw_bias = _clamp(e_gps - e_vis, -cfg.max_lat_bias_m, cfg.max_lat_bias_m)
+      a = cfg.bias_alpha
+      self._lat_bias_m = (1.0 - a) * self._lat_bias_m + a * raw_bias
+    elif s_rel_gps <= -8.0 and turn.approach_lane_y0_m is None and turn.approach_edge_side_y5_m is None:
+      raw_bias = _clamp(e_gps, -cfg.max_lat_bias_m, cfg.max_lat_bias_m)
+      a = cfg.bias_alpha
+      self._lat_bias_m = (1.0 - a) * self._lat_bias_m + a * raw_bias
 
     # 2. Online longitudinal drift cancellation:
-    # Primary: driving_vision hidden-state keyframe matching within +/-5 m of GPS
+    # Primary: multi-frame sequence correlation across driving_vision keys (with contrast gate)
     used_vis = False
-    if obs.vision_fp is not None and len(turn.approach_vis_fps) >= 3 and -23.5 <= s_rel_gps <= 0.5:
-      s_match, _ = match_vision_keyframes(
-        obs.vision_fp, s_rel_gps, turn.approach_vis_s, turn.approach_vis_fps,
-        search_window_m=cfg.vision_search_window_m,
+    if obs.vision_fp is not None and -23.5 <= s_rel_gps <= -1.5:
+      if not self._app_vis_s_hist or (s_rel_gps - self._app_vis_s_hist[-1]) >= 0.70:
+        self._app_vis_s_hist.append(float(s_rel_gps))
+        self._app_vis_fp_hist.append(tuple(int(v) for v in obs.vision_fp))
+        if len(self._app_vis_s_hist) > 36:
+          self._app_vis_s_hist.pop(0)
+          self._app_vis_fp_hist.pop(0)
+    if len(self._app_vis_s_hist) >= 5 and len(turn.approach_vis_fps) >= 5:
+      vis_shift, _ = match_vision_sequence(
+        self._app_vis_s_hist, self._app_vis_fp_hist,
+        turn.approach_vis_s, turn.approach_vis_fps,
+        max_shift_m=cfg.max_lon_bias_m,
         min_sim=cfg.vision_min_sim,
-        min_margin=cfg.vision_min_margin,
+        min_margin=cfg.vision_seq_min_margin,
+        min_bank_contrast=cfg.vision_min_bank_contrast,
       )
-      if s_match is not None:
-        raw_lon = _clamp(s_rel_gps - s_match, -cfg.max_lon_bias_m, cfg.max_lon_bias_m)
+      if vis_shift is not None:
+        raw_lon = _clamp(vis_shift, -cfg.max_lon_bias_m, cfg.max_lon_bias_m)
         step = _clamp(cfg.lon_bias_alpha * (raw_lon - self._lon_bias_m), -cfg.lon_bias_max_step_m, cfg.lon_bias_max_step_m)
         self._lon_bias_m = _clamp(self._lon_bias_m + step, -cfg.max_lon_bias_m, cfg.max_lon_bias_m)
         used_vis = True
@@ -1911,14 +1964,13 @@ class RouteReplayController:
           cte_m=cte_m, hud_pts=(),
         )
 
-      # Feedforward + Pure-Pursuit + Stanley controller (with entry anti-corner-cutting blend)
+      # Feedforward + Pure-Pursuit + Stanley controller (with smooth entry blend)
       s_into = max(0.0, s_ego - turn.s_entry_local)
       ld = _clamp(cfg.pp_min_lookahead_m + cfg.pp_lookahead_gain_s * obs.v_ego,
                   cfg.pp_min_lookahead_m, cfg.pp_max_lookahead_m)
       ff_w = cfg.ff_weight
+      t_entry = _clamp(s_into / max(cfg.entry_pp_blend_m, 0.1), 0.0, 1.0)
       if s_into < cfg.entry_pp_blend_m:
-        t_entry = _clamp(s_into / max(cfg.entry_pp_blend_m, 0.1), 0.0, 1.0)
-        ld = min(ld, 2.5 + 0.5 * s_into)
         ff_w = cfg.entry_ff_weight * (1.0 - t_entry) + cfg.ff_weight * t_entry
 
       la_e, la_n, _, _, _ = turn.point_at_s(s_ego + ld)
@@ -1937,6 +1989,9 @@ class RouteReplayController:
         + cfg.stanley_k_theta * math.sin(hdg_err_rad)
         - cfg.stanley_k_cte * cte_m
       )
+      if s_into < cfg.entry_pp_blend_m:
+        fb_limit = cfg.entry_fb_cap * (1.0 - t_entry) + 0.12 * t_entry
+        kappa_raw = kappa_ff + _clamp(kappa_raw - kappa_ff, -fb_limit, fb_limit)
 
       # Cosine exit blend back to live modelV2 near corner exit
       if s_ego >= turn.s_exit_local - 4.5 and exit_hdg_err <= cfg.exit_blend_start_deg and obs.model_valid:

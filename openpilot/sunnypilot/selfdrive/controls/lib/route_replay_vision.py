@@ -6,6 +6,7 @@ only active while Route Replay is recording or armed) and `controlsd` / `route_r
 """
 from __future__ import annotations
 
+import bisect
 from collections.abc import Sequence
 from functools import lru_cache
 import json
@@ -120,6 +121,110 @@ def match_vision_keyframes(live_fp: Sequence[int], s_gps: float,
     s_peak = s_cur + offset_norm * step
 
   return float(s_peak), float(best_sim)
+
+
+def vision_bank_contrast(kf_s: Sequence[float], kf_fps: Sequence[Sequence[int]], *, span_m: float = 4.0) -> float:
+  """Measure self-distinctiveness (`1 - cos`) across `span_m` separations in an approach bank."""
+  n = min(len(kf_s), len(kf_fps))
+  if n < 3:
+    return 0.0
+  lo = max(0.5, float(span_m) - 0.6)
+  hi = float(span_m) + 0.6
+  diffs: list[float] = []
+  for i in range(n):
+    si = float(kf_s[i])
+    for j in range(i + 1, n):
+      ds = abs(float(kf_s[j]) - si)
+      if lo <= ds <= hi:
+        diffs.append(1.0 - cosine_similarity_int8(kf_fps[i], kf_fps[j]))
+  if len(diffs) < 3:
+    return 0.0
+  return sum(diffs) / float(len(diffs))
+
+
+def match_vision_sequence(
+  live_s: Sequence[float],
+  live_fps: Sequence[Sequence[int]],
+  kf_s: Sequence[float],
+  kf_fps: Sequence[Sequence[int]],
+  *,
+  max_shift_m: float = 3.0,
+  step_m: float = 0.25,
+  min_frames: int = 5,
+  min_span_m: float = 5.0,
+  min_sim: float = 0.74,
+  min_margin: float = 0.04,
+  min_bank_contrast: float = 0.16,
+) -> tuple[float | None, float]:
+  """Estimate longitudinal GPS bias (`s_gps - s_true`) via whole-sequence visual correlation."""
+  if (
+    len(live_s) != len(live_fps)
+    or len(live_s) < min_frames
+    or len(kf_s) != len(kf_fps)
+    or len(kf_s) < 5
+  ):
+    return None, 0.0
+
+  l_xs = [float(s) for s in live_s]
+  if (max(l_xs) - min(l_xs)) < min_span_m:
+    return None, 0.0
+
+  if vision_bank_contrast(kf_s, kf_fps) < min_bank_contrast:
+    return None, 0.0
+
+  rec_pairs = sorted(zip(kf_s, kf_fps, strict=True), key=lambda item: float(item[0]))
+  r_xs = [float(p[0]) for p in rec_pairs]
+  r_fps = [p[1] for p in rec_pairs]
+
+  n_steps = int(round((2.0 * max_shift_m) / max(step_m, 1e-3))) + 1
+  shift_sims: list[tuple[float, float]] = []
+
+  for idx in range(n_steps):
+    shift = -max_shift_m + idx * step_m
+    sim_sum = 0.0
+    cnt = 0
+    for ls, lfp in zip(l_xs, live_fps, strict=True):
+      q = ls - shift
+      if q < r_xs[0] or q > r_xs[-1]:
+        continue
+      j = bisect.bisect_right(r_xs, q)
+      if j == 0:
+        j = 1
+      elif j >= len(r_xs):
+        j = len(r_xs) - 1
+      gap = r_xs[j] - r_xs[j - 1]
+      if gap > 2.2:
+        continue
+      t = (q - r_xs[j - 1]) / max(gap, 1e-6)
+      s0 = cosine_similarity_int8(lfp, r_fps[j - 1])
+      s1 = cosine_similarity_int8(lfp, r_fps[j])
+      sim_sum += (1.0 - t) * s0 + t * s1
+      cnt += 1
+    if cnt >= min_frames:
+      shift_sims.append((shift, sim_sum / float(cnt)))
+
+  if len(shift_sims) < 5:
+    return None, 0.0
+
+  best_idx = max(range(len(shift_sims)), key=lambda i: shift_sims[i][1])
+  best_shift, best_sim = shift_sims[best_idx]
+  if best_idx <= 0 or best_idx >= len(shift_sims) - 1:
+    return None, float(best_sim)
+
+  med_sim = sorted(s for _, s in shift_sims)[len(shift_sims) // 2]
+  if best_sim < min_sim or (best_sim - med_sim) < min_margin:
+    return None, float(best_sim)
+
+  _, y_prev = shift_sims[best_idx - 1]
+  s_cur, y_cur = shift_sims[best_idx]
+  _, y_next = shift_sims[best_idx + 1]
+  shift_peak = best_shift
+  denom = y_prev - 2.0 * y_cur + y_next
+  if denom < -1e-6:
+    offset_norm = max(-0.5, min(0.5, 0.5 * (y_prev - y_next) / denom))
+    shift_peak = s_cur + offset_norm * step_m
+
+  return float(shift_peak), float(best_sim)
 
 
 def _interp_profile(xs: Sequence[float], ys: Sequence[float], q: float) -> float | None:
