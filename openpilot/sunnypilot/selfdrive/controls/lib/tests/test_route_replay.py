@@ -1,4 +1,5 @@
 """Comprehensive unit & Gate 2 closed-loop simulation tests for GPS + SE(2) + Desire Route Replay."""
+from dataclasses import replace
 from pathlib import Path
 import json
 import math
@@ -15,9 +16,11 @@ from openpilot.sunnypilot.selfdrive.controls.controlsd_ext import ControlsExt
 from openpilot.sunnypilot.selfdrive.controls.lib.lane_turn_desire import LaneTurnController
 from openpilot.sunnypilot.selfdrive.controls.lib.map_road_graph import (
   bearing_deg_enu,
+  bearing_rad_enu,
   enu_to_latlon,
   latlon_to_enu,
   wrap_deg,
+  wrap_rad,
 )
 from openpilot.sunnypilot.selfdrive.controls.lib.route_replay import (
   RecordedRoute,
@@ -27,6 +30,8 @@ from openpilot.sunnypilot.selfdrive.controls.lib.route_replay import (
   RouteReplayObservation,
   RouteReplayPhase,
   RouteReplaySide,
+  _align_se2_segment_to_enu,
+  _interp_route_xy,
   build_recorded_route,
   calibrate_route_se2_graph,
   delete_saved_route,
@@ -36,7 +41,9 @@ from openpilot.sunnypilot.selfdrive.controls.lib.route_replay import (
   read_replay_desire_direction,
   read_replay_desire_state,
   refine_turn_from_pass,
+  repair_recorded_route_turns,
   save_replay_state,
+  save_route_atomic,
   write_replay_desire_snapshot,
 )
 from openpilot.sunnypilot.selfdrive.controls.lib.route_replay_vision import (
@@ -970,6 +977,161 @@ class TestRouteReplaySystem(unittest.TestCase):
     assert ControlsExt._imu_yaw_rad(sm_bad, pose_ok) is None
     assert ControlsExt._imu_yaw_rad(sm_ok, pose_nan) is None
     assert ControlsExt._imu_yaw_rad(sm_ok, None) is None
+
+  def test_part0_se2_recording_closure_and_saved_route_repair(self):
+    def _measure_turn_closure(route_obj: RecordedRoute, t_idx: int) -> tuple[float, float, float, float]:
+      t = route_obj.turns[t_idx]
+      n_pts = len(t.pts_e)
+      en_i = min(range(n_pts), key=lambda k: math.hypot(t.pts_e[k], t.pts_n[k]))
+      ex_i = min(range(en_i, n_pts), key=lambda k: abs(t.pts_s[k] - t.s_exit_local))
+
+      i_b = min(range(0, en_i + 1), key=lambda k: abs(t.pts_s[k] - (t.pts_s[en_i] - 1.0)))
+      i_a = min(range(0, i_b + 1), key=lambda k: abs(t.pts_s[k] - (t.pts_s[en_i] - 5.0)))
+      th_in = bearing_rad_enu(t.pts_e[i_b] - t.pts_e[i_a], t.pts_n[i_b] - t.pts_n[i_a])
+      d_in = abs(math.degrees(wrap_rad(math.radians(t.in_heading_deg) - th_in)))
+
+      o_a = min(range(ex_i, n_pts), key=lambda k: abs(t.pts_s[k] - (t.pts_s[ex_i] + 1.0)))
+      o_b = min(range(o_a, n_pts), key=lambda k: abs(t.pts_s[k] - (t.pts_s[ex_i] + 6.0)))
+      th_out = bearing_rad_enu(t.pts_e[o_b] - t.pts_e[o_a], t.pts_n[o_b] - t.pts_n[o_a])
+      out_rad = math.radians(t.out_heading_deg)
+      d_out = abs(math.degrees(wrap_rad(out_rad - th_out)))
+
+      en_e, en_n = _interp_route_xy(route_obj, t.s_route_entry)
+      ex_e, ex_n = _interp_route_xy(route_obj, t.s_route_exit)
+      ex_dx, ex_dy = ex_e - en_e, ex_n - en_n
+      cte_ex = (t.pts_e[ex_i] - ex_dx) * math.cos(out_rad) - (t.pts_n[ex_i] - ex_dy) * math.sin(out_rad)
+      e10, n10, _, _, _ = t.point_at_s(t.s_exit_local + 10.0)
+      ex10_dx = ex_dx + 10.0 * math.sin(out_rad)
+      ex10_dy = ex_dy + 10.0 * math.cos(out_rad)
+      cte_ex10 = (e10 - ex10_dx) * math.cos(out_rad) - (n10 - ex10_dy) * math.sin(out_rad)
+      return d_in, d_out, cte_ex, cte_ex10
+
+    # 1. Direct _align_se2_segment_to_enu with 45 deg odom offset, -5 deg gyro under-sweep, and +4% scale error
+    odom_raw: list[tuple[float, float]] = []
+    cx, cy, ch = 0.0, 0.0, math.radians(45.0)
+    ds = 0.5
+    e_idx, x_idx = -1, -1
+    # 20 m straight (40 steps)
+    for k in range(41):
+      odom_raw.append((cx, cy))
+      if k == 40:
+        e_idx = len(odom_raw) - 1
+        break
+      cx += (ds * 1.04) * math.sin(ch)
+      cy += (ds * 1.04) * math.cos(ch)
+    # 90 deg turn under-swept to 85 deg over R=12 m (~38 steps)
+    n_turn = 38
+    d_th = math.radians(85.0) / n_turn
+    for _ in range(n_turn):
+      ch += d_th
+      cx += (ds * 1.04) * math.sin(ch)
+      cy += (ds * 1.04) * math.cos(ch)
+      odom_raw.append((cx, cy))
+    x_idx = len(odom_raw) - 1
+    # 20 m straight exit
+    for _ in range(40):
+      cx += (ds * 1.04) * math.sin(ch)
+      cy += (ds * 1.04) * math.cos(ch)
+      odom_raw.append((cx, cy))
+
+    closed = _align_se2_segment_to_enu(
+      odom_raw,
+      gps_anchor_xy=(0.0, 20.0),
+      gps_in_hdg_rad=0.0,
+      gps_exit_xy=(12.0, 32.0),
+      entry_idx_in_seg=e_idx,
+      exit_idx_in_seg=x_idx,
+      gps_out_hdg_rad=math.pi / 2.0,
+    )
+    assert math.hypot(closed[e_idx][0] - 0.0, closed[e_idx][1] - 20.0) < 1e-6
+    assert math.hypot(closed[x_idx][0] - 12.0, closed[x_idx][1] - 32.0) < 0.05
+    out_brg = bearing_rad_enu(closed[x_idx + 12][0] - closed[x_idx + 2][0],
+                              closed[x_idx + 12][1] - closed[x_idx + 2][1])
+    assert abs(math.degrees(wrap_rad(math.pi / 2.0 - out_brg))) <= 1.5
+    p_tail = closed[x_idx + 20]
+    cte_tail = (p_tail[0] - 22.0) * math.cos(math.pi / 2.0) - (p_tail[1] - 32.0) * math.sin(math.pi / 2.0)
+    assert abs(cte_tail) <= 0.25, cte_tail
+
+    # 2. End-to-end RouteRecorder with 120 deg standstill initial heading error, 0.95x gyro under-read, 20 Hz imu_yaw_rad
+    with tempfile.TemporaryDirectory() as tmp_dir:
+      rec = RouteRecorder(routes_dir=Path(tmp_dir), async_io=False)
+      rec.start("part0_recorder_test")
+      e_t, n_t, h_t = 0.0, 0.0, 0.0
+      v_t, dt = 5.0, 0.02
+      ekf_yaw = h_t
+      # 40 m straight -> 90 deg right turn (R=12 m) -> 40 m straight
+      segs = [(40.0 / v_t, 0.0), ((0.5 * math.pi * 12.0) / v_t, 1.0 / 12.0), (40.0 / v_t, 0.0)]
+      tick = 0
+      for dur_s, kap in segs:
+        n_steps = int(round(dur_s / dt))
+        for _ in range(n_steps):
+          rlat, rlon = enu_to_latlon(e_t, n_t, self.REF_LAT, self.REF_LON)
+          true_brg = math.degrees(h_t) % 360.0
+          obs_brg = (true_brg + 120.0) % 360.0 if tick == 0 else true_brg
+          if tick % 3 == 0:
+            ekf_yaw = h_t
+          rec.step(
+            dt, rlat, rlon, obs_brg, True, 0.35, v_t,
+            0.95 * v_t * kap, kap, imu_yaw_rad=ekf_yaw,
+          )
+          mid = h_t + 0.5 * v_t * kap * dt
+          e_t += v_t * math.sin(mid) * dt
+          n_t += v_t * math.cos(mid) * dt
+          h_t = (h_t + v_t * kap * dt) % (2.0 * math.pi)
+          tick += 1
+
+      rec_route = build_recorded_route(rec._samples, name="part0_recorder_test")
+      assert rec_route is not None and len(rec_route.turns) == 1
+      d_in, d_out, cte_ex, cte_ex10 = _measure_turn_closure(rec_route, 0)
+      assert d_in <= 3.5, d_in
+      assert d_out <= 1.5, d_out
+      assert abs(cte_ex) <= 0.20, cte_ex
+      assert abs(cte_ex10) <= 0.30, cte_ex10
+
+      # 3. repair_recorded_route_turns + load_saved_route auto-repair & idempotency
+      raw_clean = _simulate_commute_samples(self.REF_LAT, self.REF_LON, include_vision=True)
+      clean_route = build_recorded_route(raw_clean, name="part0_repair_test")
+      assert clean_route is not None and len(clean_route.turns) >= 1
+      t0 = clean_route.turns[0]
+      rot_err = math.radians(-6.5)  # rotate counter-clockwise (wide left exit, reproducing commute 1 failure)
+      cr, sr = math.cos(rot_err), math.sin(rot_err)
+      bad_e = tuple(e_ * cr + n_ * sr for e_, n_ in zip(t0.pts_e, t0.pts_n))
+      bad_n = tuple(-e_ * sr + n_ * cr for e_, n_ in zip(t0.pts_e, t0.pts_n))
+      bad_t0 = replace(
+        t0,
+        pts_e=bad_e,
+        pts_n=bad_n,
+        pts_theta_rad=tuple(wrap_rad(th + rot_err) for th in t0.pts_theta_rad),
+        cal_passes=5,
+      )
+      corrupt_route = replace(
+        clean_route,
+        turns=(bad_t0,) + clean_route.turns[1:],
+        cal_passes=5,
+      )
+      _, bad_d_out, _, bad_cte10 = _measure_turn_closure(corrupt_route, 0)
+      assert bad_d_out > 5.0 and abs(bad_cte10) > 1.5, (bad_d_out, bad_cte10)
+
+      rep_route, n_rep = repair_recorded_route_turns(corrupt_route)
+      assert n_rep == 1, n_rep
+      rep_t0 = rep_route.turns[0]
+      assert rep_t0.cal_passes == 5
+      assert rep_t0.anchor_lat == t0.anchor_lat and rep_t0.anchor_lon == t0.anchor_lon
+      assert rep_t0.approach_vis_fps == t0.approach_vis_fps
+      _, rep_d_out, rep_cte_ex, rep_cte10 = _measure_turn_closure(rep_route, 0)
+      assert rep_d_out <= 1.5, rep_d_out
+      assert abs(rep_cte_ex) <= 0.10, rep_cte_ex
+      assert abs(rep_cte10) <= 0.25, rep_cte10
+
+      rep_again, n_rep2 = repair_recorded_route_turns(rep_route)
+      assert n_rep2 == 0 and rep_again is rep_route, n_rep2
+
+      save_route_atomic(corrupt_route, Path(tmp_dir))
+      loaded = load_saved_route(corrupt_route.route_id, Path(tmp_dir))
+      assert loaded is not None
+      assert repair_recorded_route_turns(loaded)[1] == 0
+      _, load_d_out, _, load_cte10 = _measure_turn_closure(loaded, 0)
+      assert load_d_out <= 1.5 and abs(load_cte10) <= 0.25, (load_d_out, load_cte10)
 
 
 if __name__ == "__main__":

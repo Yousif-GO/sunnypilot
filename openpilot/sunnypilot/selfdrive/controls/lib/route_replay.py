@@ -227,7 +227,9 @@ def load_saved_route(route_id: str, routes_dir: Path = DEFAULT_ROUTES_DIR) -> Re
   if not cand.exists():
     return None
   try:
-    return RecordedRoute.from_dict(json.loads(cand.read_text(encoding="utf-8")))
+    route = RecordedRoute.from_dict(json.loads(cand.read_text(encoding="utf-8")))
+    route, _ = repair_recorded_route_turns(route)
+    return route
   except Exception:
     return None
 
@@ -659,47 +661,113 @@ def _align_se2_segment_to_enu(
   gps_exit_xy: tuple[float, float],
   entry_idx_in_seg: int,
   exit_idx_in_seg: int,
+  gps_out_hdg_rad: float | None = None,
 ) -> list[tuple[float, float]]:
-  """Rigidly (and bounded-scale) align local SE(2) turn arc into anchor ENU frame."""
-  oe0, on0 = odom_seg[entry_idx_in_seg]
-  oe1, on1 = odom_seg[exit_idx_in_seg]
-  chord_odom_e, chord_odom_n = oe1 - oe0, on1 - on0
-  chord_gps_e, chord_gps_n = gps_exit_xy[0] - gps_anchor_xy[0], gps_exit_xy[1] - gps_anchor_xy[1]
-  l_odom = math.hypot(chord_odom_e, chord_odom_n)
-  l_gps = math.hypot(chord_gps_e, chord_gps_n)
+  """Align local SE(2) turn arc into ENU frame and close exit heading/position."""
+  n = len(odom_seg)
+  if n < 2:
+    return list(odom_seg)
 
-  if l_odom > 5.0 and l_gps > 5.0:
-    th_odom = bearing_rad_enu(chord_odom_e, chord_odom_n)
-    th_gps = bearing_rad_enu(chord_gps_e, chord_gps_n)
-    dth = wrap_rad(th_gps - th_odom)
-    scale = l_gps / l_odom
-    if abs(dth) <= math.radians(15.0) and 0.90 <= scale <= 1.10:
-      rot = dth
-    else:
-      scale = 1.0
-      # Fallback: align by initial incoming tangent heading
-      i0 = max(0, entry_idx_in_seg - 4)
-      rot = wrap_rad(gps_in_hdg_rad - bearing_rad_enu(oe0 - odom_seg[i0][0], on0 - odom_seg[i0][1]))
+  e_i = max(0, min(n - 1, entry_idx_in_seg))
+  x_i = max(e_i, min(n - 1, exit_idx_in_seg))
+
+  seg_s = [0.0]
+  for k in range(1, n):
+    seg_s.append(seg_s[-1] + math.hypot(odom_seg[k][0] - odom_seg[k - 1][0],
+                                        odom_seg[k][1] - odom_seg[k - 1][1]))
+
+  # Step A: Incoming straight-approach tangent alignment around entry onto gps_anchor_xy
+  oe0, on0 = odom_seg[e_i]
+  i_b = min(range(0, e_i + 1), key=lambda k: abs(seg_s[k] - (seg_s[e_i] - 1.0)))
+  i_a = min(range(0, i_b + 1), key=lambda k: abs(seg_s[k] - (seg_s[e_i] - 5.0)))
+  if math.hypot(odom_seg[i_b][0] - odom_seg[i_a][0], odom_seg[i_b][1] - odom_seg[i_a][1]) < 1.0:
+    i_b = e_i
+    i_a = max(0, e_i - 4)
+
+  in_de = odom_seg[i_b][0] - odom_seg[i_a][0]
+  in_dn = odom_seg[i_b][1] - odom_seg[i_a][1]
+  if math.hypot(in_de, in_dn) >= 0.5:
+    rot_in = wrap_rad(gps_in_hdg_rad - bearing_rad_enu(in_de, in_dn))
+  elif e_i + 1 < n and math.hypot(odom_seg[e_i + 1][0] - oe0, odom_seg[e_i + 1][1] - on0) >= 0.2:
+    rot_in = wrap_rad(gps_in_hdg_rad - bearing_rad_enu(odom_seg[e_i + 1][0] - oe0,
+                                                       odom_seg[e_i + 1][1] - on0))
   else:
-    scale = 1.0
-    i0 = max(0, entry_idx_in_seg - 4)
-    if math.hypot(oe0 - odom_seg[i0][0], on0 - odom_seg[i0][1]) > 1.0:
-      rot = wrap_rad(gps_in_hdg_rad - bearing_rad_enu(oe0 - odom_seg[i0][0], on0 - odom_seg[i0][1]))
-    else:
-      rot = 0.0
+    rot_in = 0.0
 
-  # Compass heading clockwise rotation by `rot`:
-  # ENU vector (e, n) rotated clockwise by `rot` radians:
+  # Compass heading clockwise rotation by `rot_in`:
   # e' = e * cos(rot) + n * sin(rot), n' = -e * sin(rot) + n * cos(rot)
-  cr, sr = math.cos(rot), math.sin(rot)
-  out: list[tuple[float, float]] = []
+  cr, sr = math.cos(rot_in), math.sin(rot_in)
+  rot_pts: list[tuple[float, float]] = []
   for oe, on in odom_seg:
-    de = (oe - oe0) * scale
-    dn = (on - on0) * scale
-    re = gps_anchor_xy[0] + (de * cr + dn * sr)
-    rn = gps_anchor_xy[1] + (-de * sr + dn * cr)
-    out.append((re, rn))
-  return out
+    de = oe - oe0
+    dn = on - on0
+    rot_pts.append((gps_anchor_xy[0] + (de * cr + dn * sr),
+                    gps_anchor_xy[1] + (-de * sr + dn * cr)))
+
+  # Step B: Curvature-weighted angular sweep closure onto outgoing GPS heading
+  if gps_out_hdg_rad is not None and math.isfinite(gps_out_hdg_rad) and x_i > e_i + 2:
+    o_a = min(range(x_i, n), key=lambda k: abs(seg_s[k] - (seg_s[x_i] + 1.0)))
+    o_b = min(range(o_a, n), key=lambda k: abs(seg_s[k] - (seg_s[x_i] + 6.0)))
+    if math.hypot(rot_pts[o_b][0] - rot_pts[o_a][0], rot_pts[o_b][1] - rot_pts[o_a][1]) < 1.0:
+      o_a = x_i
+      o_b = min(n - 1, x_i + 4)
+
+    ode = rot_pts[o_b][0] - rot_pts[o_a][0]
+    odn = rot_pts[o_b][1] - rot_pts[o_a][1]
+    if math.hypot(ode, odn) >= 0.8:
+      th_out_odom = bearing_rad_enu(ode, odn)
+      sweep_err = wrap_rad(gps_out_hdg_rad - th_out_odom)
+      if abs(sweep_err) <= math.radians(18.0):
+        th_k: list[float] = []
+        ds_k: list[float] = []
+        last_th = gps_in_hdg_rad
+        for k in range(n - 1):
+          dx = rot_pts[k + 1][0] - rot_pts[k][0]
+          dy = rot_pts[k + 1][1] - rot_pts[k][1]
+          ds = math.hypot(dx, dy)
+          ds_k.append(ds)
+          if ds >= 1e-6:
+            last_th = bearing_rad_enu(dx, dy)
+          th_k.append(last_th)
+
+        weights = [
+          abs(wrap_rad(th_k[k] - th_k[k - 1])) + 1e-4 if k > 0 else 1e-4
+          for k in range(e_i, x_i)
+        ]
+        w_sum = sum(weights)
+        if w_sum > 0.0:
+          acc = 0.0
+          cur = rot_pts[e_i]
+          for k in range(e_i, n - 1):
+            if k < x_i:
+              d_add = sweep_err * (weights[k - e_i] / w_sum)
+              acc_mid = acc + 0.5 * d_add
+              acc += d_add
+            else:
+              acc_mid = sweep_err
+            th_new = th_k[k] + acc_mid
+            cur = (cur[0] + ds_k[k] * math.sin(th_new),
+                   cur[1] + ds_k[k] * math.cos(th_new))
+            rot_pts[k + 1] = cur
+
+  # Step C: C2 quintic endpoint translation onto gps_exit_xy (zero entry/exit curvature jump)
+  s_b = [0.0]
+  for k in range(1, n):
+    s_b.append(s_b[-1] + math.hypot(rot_pts[k][0] - rot_pts[k - 1][0],
+                                    rot_pts[k][1] - rot_pts[k - 1][1]))
+  turn_span = s_b[x_i] - s_b[e_i]
+  err_e = gps_exit_xy[0] - rot_pts[x_i][0]
+  err_n = gps_exit_xy[1] - rot_pts[x_i][1]
+  if x_i > e_i and turn_span > 1.0 and math.hypot(err_e, err_n) <= 4.5:
+    for k in range(e_i + 1, n):
+      if k >= x_i:
+        w = 1.0
+      else:
+        u = (s_b[k] - s_b[e_i]) / turn_span
+        w = u * u * u * (10.0 - 15.0 * u + 6.0 * u * u)
+      rot_pts[k] = (rot_pts[k][0] + w * err_e, rot_pts[k][1] + w * err_n)
+
+  return rot_pts
 
 
 def build_recorded_route(
@@ -898,6 +966,7 @@ def build_recorded_route(
           gps_exit_xy=(ex0, ey0),
           entry_idx_in_seg=idx_en - idx_lo,
           exit_idx_in_seg=idx_ex - idx_lo,
+          gps_out_hdg_rad=out_hdg_rad,
         )
         turn_pts_anchor = [(e - ax0, n - ay0) for e, n in aligned_global]
         turn_vs = [float(filtered[k].get("v_ego", 5.0)) for k in range(idx_lo, idx_hi + 1)]
@@ -974,6 +1043,125 @@ def build_recorded_route(
   )
 
 
+def _interp_route_xy(route: RecordedRoute, s_target: float) -> tuple[float, float]:
+  """Linearly interpolate global 1 m ENU (e, n) along route.pts_s, clamped to endpoints."""
+  s_arr = route.pts_s
+  if not s_arr or not route.pts_e or not route.pts_n:
+    return 0.0, 0.0
+  n = min(len(s_arr), len(route.pts_e), len(route.pts_n))
+  if s_target <= s_arr[0] or n == 1:
+    return float(route.pts_e[0]), float(route.pts_n[0])
+  if s_target >= s_arr[n - 1]:
+    return float(route.pts_e[n - 1]), float(route.pts_n[n - 1])
+  lo, hi = 0, n - 1
+  while hi - lo > 1:
+    mid = (lo + hi) // 2
+    if s_arr[mid] <= s_target:
+      lo = mid
+    else:
+      hi = mid
+  ds = s_arr[hi] - s_arr[lo]
+  f = 0.0 if ds < 1e-6 else _clamp((s_target - s_arr[lo]) / ds, 0.0, 1.0)
+  e = route.pts_e[lo] + f * (route.pts_e[hi] - route.pts_e[lo])
+  nn = route.pts_n[lo] + f * (route.pts_n[hi] - route.pts_n[lo])
+  return float(e), float(nn)
+
+
+def repair_recorded_route_turns(route: RecordedRoute) -> tuple[RecordedRoute, int]:
+  """Idempotently repair saved turn polylines whose exit heading/position remained unclosed."""
+  if len(route.pts_e) < 4 or not route.turns:
+    return route, 0
+
+  new_turns: list[RecordedTurn] = []
+  repaired_count = 0
+
+  for turn in route.turns:
+    n_pts = len(turn.pts_e)
+    if n_pts < 12 or len(turn.pts_n) != n_pts or len(turn.pts_s) != n_pts:
+      new_turns.append(turn)
+      continue
+
+    en_e, en_n = _interp_route_xy(route, turn.s_route_entry)
+    ex_e, ex_n = _interp_route_xy(route, turn.s_route_exit)
+    ex_dx, ex_dy = ex_e - en_e, ex_n - en_n
+    if math.hypot(ex_dx, ex_dy) < 3.0:
+      new_turns.append(turn)
+      continue
+
+    en_i = min(range(n_pts), key=lambda k: math.hypot(turn.pts_e[k], turn.pts_n[k]))
+    ex_i = min(range(en_i, n_pts), key=lambda k: abs(turn.pts_s[k] - turn.s_exit_local))
+
+    in_rad = math.radians(turn.in_heading_deg)
+    i_b = min(range(0, en_i + 1), key=lambda k: abs(turn.pts_s[k] - (turn.pts_s[en_i] - 1.0)))
+    i_a = min(range(0, i_b + 1), key=lambda k: abs(turn.pts_s[k] - (turn.pts_s[en_i] - 5.0)))
+    ide = turn.pts_e[i_b] - turn.pts_e[i_a]
+    idn = turn.pts_n[i_b] - turn.pts_n[i_a]
+    th_in_turn = bearing_rad_enu(ide, idn) if math.hypot(ide, idn) >= 0.8 else in_rad
+    d_in_deg = abs(math.degrees(wrap_rad(in_rad - th_in_turn)))
+
+    o_a = min(range(ex_i, n_pts), key=lambda k: abs(turn.pts_s[k] - (turn.pts_s[ex_i] + 1.0)))
+    o_b = min(range(o_a, n_pts), key=lambda k: abs(turn.pts_s[k] - (turn.pts_s[ex_i] + 6.0)))
+    ode = turn.pts_e[o_b] - turn.pts_e[o_a]
+    odn = turn.pts_n[o_b] - turn.pts_n[o_a]
+    if math.hypot(ode, odn) >= 0.8:
+      th_out_turn = bearing_rad_enu(ode, odn)
+    else:
+      th_out_turn = turn.pts_theta_rad[ex_i] if len(turn.pts_theta_rad) == n_pts else math.radians(turn.out_heading_deg)
+
+    out_rad = math.radians(turn.out_heading_deg)
+    d_out_deg = abs(math.degrees(wrap_rad(out_rad - th_out_turn)))
+    cte_ex = (turn.pts_e[ex_i] - ex_dx) * math.cos(out_rad) - (turn.pts_n[ex_i] - ex_dy) * math.sin(out_rad)
+
+    e10, n10, _, _, _ = turn.point_at_s(turn.s_exit_local + 10.0)
+    ex10_dx = ex_dx + 10.0 * math.sin(out_rad)
+    ex10_dy = ex_dy + 10.0 * math.cos(out_rad)
+    cte_ex10 = (e10 - ex10_dx) * math.cos(out_rad) - (n10 - ex10_dy) * math.sin(out_rad)
+
+    if d_in_deg <= 2.5 and d_out_deg <= 1.8 and abs(cte_ex) <= 0.50 and abs(cte_ex10) <= 0.75:
+      new_turns.append(turn)
+      continue
+
+    closed_xy = _align_se2_segment_to_enu(
+      list(zip(turn.pts_e, turn.pts_n)),
+      gps_anchor_xy=(0.0, 0.0),
+      gps_in_hdg_rad=math.radians(turn.in_heading_deg),
+      gps_exit_xy=(ex_dx, ex_dy),
+      entry_idx_in_seg=en_i,
+      exit_idx_in_seg=ex_i,
+      gps_out_hdg_rad=out_rad,
+    )
+    vs_in = list(turn.pts_v_ms) if len(turn.pts_v_ms) == n_pts else [5.0] * n_pts
+    t_xy, t_v, t_s = _resample_enu_with_aux(closed_xy, vs_in, step_m=0.25)
+    if len(t_xy) < 12:
+      new_turns.append(turn)
+      continue
+    t_xy = _smooth_enu_polyline(t_xy, passes=2)
+    t_th, t_k = _compute_headings_and_kappa(t_xy, t_s, span=4)
+
+    new_en_i = min(range(len(t_xy)), key=lambda idx_: math.hypot(t_xy[idx_][0], t_xy[idx_][1]))
+    new_ex_i = min(range(new_en_i, len(t_xy)),
+                   key=lambda idx_: math.hypot(t_xy[idx_][0] - ex_dx, t_xy[idx_][1] - ex_dy))
+    new_s_entry = t_s[new_en_i]
+    new_s_exit = max(new_s_entry + 3.0, t_s[new_ex_i])
+
+    new_turns.append(replace(
+      turn,
+      s_entry_local=new_s_entry,
+      s_exit_local=new_s_exit,
+      pts_e=tuple(p[0] for p in t_xy),
+      pts_n=tuple(p[1] for p in t_xy),
+      pts_s=tuple(t_s),
+      pts_theta_rad=tuple(t_th),
+      pts_kappa=tuple(t_k),
+      pts_v_ms=tuple(t_v),
+    ))
+    repaired_count += 1
+
+  if repaired_count == 0:
+    return route, 0
+  return replace(route, turns=tuple(new_turns)), repaired_count
+
+
 class RouteRecorder:
   """100 Hz RAM route + SE(2) turn recorder with non-blocking atomic save."""
 
@@ -986,6 +1174,9 @@ class RouteRecorder:
     self._odom_e = 0.0
     self._odom_n = 0.0
     self._odom_hdg_rad = 0.0
+    self._imu_ref_hdg = 0.0
+    self._prev_imu_yaw_rad: float | None = None
+    self._imu_yaw_reject_ticks = 0
     self._last_stored_pos: tuple[float, float] | None = None
     self._origin_lat = 0.0
     self._origin_lon = 0.0
@@ -1003,6 +1194,9 @@ class RouteRecorder:
     self._odom_e = 0.0
     self._odom_n = 0.0
     self._odom_hdg_rad = 0.0
+    self._imu_ref_hdg = 0.0
+    self._prev_imu_yaw_rad = None
+    self._imu_yaw_reject_ticks = 0
     self._last_stored_pos = None
     self._origin_lat = 0.0
     self._origin_lon = 0.0
@@ -1018,7 +1212,8 @@ class RouteRecorder:
            left_edge_std: float = 10.0, right_edge_std: float = 10.0,
            left_edge_open_delta: float | None = None,
            right_edge_open_delta: float | None = None,
-           vision_fp: tuple[int, ...] | None = None) -> None:
+           vision_fp: tuple[int, ...] | None = None,
+           imu_yaw_rad: float | None = None) -> None:
     if not self.active or not pose_valid or hacc_m > 4.5:
       return
     if not (math.isfinite(rear_lat) and math.isfinite(rear_lon) and math.isfinite(heading_deg)):
@@ -1028,6 +1223,9 @@ class RouteRecorder:
       self._origin_lat = rear_lat
       self._origin_lon = rear_lon
       self._odom_hdg_rad = math.radians(heading_deg)
+      self._imu_ref_hdg = self._odom_hdg_rad
+      self._prev_imu_yaw_rad = imu_yaw_rad if (imu_yaw_rad is not None and math.isfinite(imu_yaw_rad)) else None
+      self._imu_yaw_reject_ticks = 0
 
     # Propagate local SE(2) odometry continuously at 100 Hz
     if 0.0 < dt <= 0.25 and math.isfinite(v_ego) and math.isfinite(yaw_rate_rad_s):
@@ -1035,6 +1233,33 @@ class RouteRecorder:
       self._odom_e += v_ego * dt * math.sin(mid_hdg)
       self._odom_n += v_ego * dt * math.cos(mid_hdg)
       self._odom_hdg_rad = (self._odom_hdg_rad + yaw_rate_rad_s * dt) % (2.0 * math.pi)
+      if imu_yaw_rad is not None and math.isfinite(imu_yaw_rad):
+        if self._prev_imu_yaw_rad is None:
+          self._prev_imu_yaw_rad = imu_yaw_rad
+          self._imu_ref_hdg = self._odom_hdg_rad
+          self._imu_yaw_reject_ticks = 0
+        else:
+          dyaw = wrap_rad(imu_yaw_rad - self._prev_imu_yaw_rad)
+          if abs(dyaw) <= math.radians(8.0):
+            self._prev_imu_yaw_rad = imu_yaw_rad
+            self._imu_yaw_reject_ticks = 0
+            if abs(dyaw) > 1e-6:
+              self._imu_ref_hdg = (self._imu_ref_hdg + dyaw) % (2.0 * math.pi)
+              err = wrap_rad(self._imu_ref_hdg - self._odom_hdg_rad)
+              if abs(err) <= math.radians(8.0):
+                self._odom_hdg_rad = (self._odom_hdg_rad + 0.5 * err) % (2.0 * math.pi)
+              else:
+                self._imu_ref_hdg = self._odom_hdg_rad
+          else:
+            self._imu_yaw_reject_ticks += 1
+            if self._imu_yaw_reject_ticks >= 5:
+              self._prev_imu_yaw_rad = imu_yaw_rad
+              self._imu_ref_hdg = self._odom_hdg_rad
+              self._imu_yaw_reject_ticks = 0
+      if abs(current_curvature) <= 0.015 and v_ego >= 2.0 and hacc_m <= 2.5:
+        corr = 0.02 * wrap_rad(math.radians(heading_deg) - self._odom_hdg_rad)
+        self._odom_hdg_rad = (self._odom_hdg_rad + corr) % (2.0 * math.pi)
+        self._imu_ref_hdg = (self._imu_ref_hdg + corr) % (2.0 * math.pi)
       ds = max(0.0, v_ego) * dt
       self._est_distance_m += ds
       # Quick live UI turn counter estimate (exact count computed on stop)
@@ -1828,6 +2053,7 @@ class RouteReplayController:
         left_edge_open_delta=obs.left_road_edge_open_delta,
         right_edge_open_delta=obs.right_road_edge_open_delta,
         vision_fp=obs.vision_fp,
+        imu_yaw_rad=obs.imu_yaw_rad,
       )
       return self._cmd(obs, override_active=False, hold_blinker_lat=False, desired_curvature=mc, reason="recording")
 
