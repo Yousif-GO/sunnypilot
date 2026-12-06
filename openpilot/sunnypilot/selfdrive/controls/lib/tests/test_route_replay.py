@@ -4,6 +4,9 @@ import json
 import math
 import tempfile
 import unittest
+from unittest import mock
+
+import numpy as np
 
 from openpilot.cereal import custom
 from openpilot.selfdrive.controls.lib.desire_helper import DesireHelper
@@ -23,20 +26,56 @@ from openpilot.sunnypilot.selfdrive.controls.lib.route_replay import (
   RouteReplayPhase,
   RouteReplaySide,
   build_recorded_route,
+  calibrate_route_se2_graph,
   delete_saved_route,
   list_saved_routes,
   load_replay_state,
   load_saved_route,
   read_replay_desire_direction,
+  read_replay_desire_state,
+  refine_turn_from_pass,
   save_replay_state,
   write_replay_desire_snapshot,
+)
+from openpilot.sunnypilot.selfdrive.controls.lib.route_replay_vision import (
+  VisionFingerprintPublisher,
+  compress_vision_hidden_state,
+  cosine_similarity_int8,
+  match_vision_keyframes,
+  read_replay_vision_fp,
 )
 
 TurnDirection = custom.ModelDataV2SP.TurnDirection
 
 
-def _simulate_commute_samples(ref_lat: float = 23.5800, ref_lon: float = 58.1900) -> list[dict]:
-  """Simulate a smooth Home -> Work commute trajectory (North -> R90 -> East -> L90 -> North) @ 100 Hz."""
+def _spatial_vision_fp(e: float, n: float) -> tuple[int, ...]:
+  """Deterministic location-dependent scene embedding varying cleanly over ~2 m spatial wavelength."""
+  vec = np.zeros(256, dtype=np.float32)
+  # Smooth spatial Fourier basis + localized landmark bumps so nearby 1 m keyframes are distinct
+  for k in range(32):
+    fe = 0.09 + 0.041 * (k % 8)
+    fn = 0.07 + 0.053 * (k // 8)
+    phase = 0.37 * k
+    vec[8 * k:(8 * k + 8)] = math.sin(e * fe + n * fn + phase) + 0.5 * math.cos(0.18 * (e - n) * (k % 5 + 1))
+  fp = compress_vision_hidden_state(vec)
+  assert fp is not None
+  return fp
+
+
+def _corner_edge_open_delta(e: float, n: float) -> float:
+  """Realistic Muscat curb opening flare curve (y(x=18m) - y(x=3m)) peaking at corners (60, 0) & (124, 55)."""
+  # Turn 0 entry is around (e=0, n=60) heading North; Turn 1 entry is around (e=64, n=69) heading East
+  d_t0 = 60.0 - n  # distance remaining before turn 0 while approaching North (60 -> 0)
+  flare = 0.6
+  if abs(e) < 12.0 and -4.0 <= d_t0 <= 22.0:
+    # Curb visibly flares from +0.6 m (15m out) -> +4.8 m at turn entry (d_t0=0)
+    flare = 0.6 + 4.2 / (1.0 + math.exp((d_t0 - 4.0) / 2.2))
+  return float(flare)
+
+
+def _simulate_commute_samples(ref_lat: float = 23.5800, ref_lon: float = 58.1900,
+                              include_vision: bool = False) -> list[dict]:
+  """Simulate a smooth Home -> Work commute trajectory (North -> R90 -> East -> L90 -> North) @ 20 Hz."""
   dt = 0.05  # 20 Hz dense stream
   e, n, hdg = 0.0, 0.0, 0.0
   oe, on, oh = 0.0, 0.0, 0.0
@@ -71,6 +110,9 @@ def _simulate_commute_samples(ref_lat: float = 23.5800, ref_lon: float = 58.1900
         "left_edge_y5": l_edge,
         "right_edge_std": r_std,
         "left_edge_std": l_std,
+        "edge_open_r": _corner_edge_open_delta(e, n) if (include_vision and abs(curvature) < 0.02) else None,
+        "edge_open_l": 0.5 if (include_vision and abs(curvature) < 0.02) else None,
+        "vis_fp": _spatial_vision_fp(e, n) if include_vision else None,
       })
 
   # 1. Straight approach North: 50 m @ 10 m/s -> decel
@@ -157,14 +199,18 @@ class TestRouteReplaySystem(unittest.TestCase):
     trigger_driver_override_turn0: bool = False,
     blindspot_turn0: bool = False,
     speed_abort_turn0: bool = False,
+    use_vision_fp: bool = False,
+    use_edge_open: bool = False,
+    auto_calibrate: bool = False,
   ) -> dict:
-    raw = _simulate_commute_samples(self.REF_LAT, self.REF_LON)
+    raw = _simulate_commute_samples(self.REF_LAT, self.REF_LON, include_vision=(use_vision_fp or use_edge_open))
     route = build_recorded_route(raw, name="home -> work")
     assert route is not None and len(route.turns) == 2
 
     with tempfile.TemporaryDirectory() as tmp:
       ctrl = RouteReplayController(routes_dir=Path(tmp) / "routes", state_path=Path(tmp) / "state.json", async_io=False)
       ctrl.mode = mode
+      ctrl.auto_calibrate = auto_calibrate
       ctrl.set_route(route)
 
       # True vehicle state started on incoming Northbound road at s=10 m (10 m/s)
@@ -176,9 +222,13 @@ class TestRouteReplaySystem(unittest.TestCase):
       tracked_turns: set[int] = set()
       done_turns: set[int] = set()
       desires_seen: set[int] = set()
+      approach_desires_seen: set[int] = set()
+      suppress_always = True
       yielded_reasons: list[str] = []
       max_cte_during_tracking = 0.0
       per_turn_cte: dict[int, float] = {0: 0.0, 1: 0.0}
+      lat_bias_hist: dict[int, float] = {}
+      lon_bias_hist: dict[int, float] = {}
       shadow_actuated = False
 
       turn0 = route.turns[0]
@@ -260,6 +310,10 @@ class TestRouteReplaySystem(unittest.TestCase):
 
         bsm_r = bool(blindspot_turn0 and ctrl.phase == RouteReplayPhase.APPROACH and ctrl._active_turn and ctrl._active_turn.turn_id == 0)
 
+        world_e, world_n = latlon_to_enu(
+          *enu_to_latlon(e, n, route.origin_lat, route.origin_lon),
+          self.REF_LAT, self.REF_LON,
+        )
         cmd = ctrl.step(RouteReplayObservation(
           dt=dt, mode=mode, lat_ready=True, v_ego=v,
           yaw_rate_rad_s=v * kappa_act, current_curvature=kappa_act,
@@ -273,11 +327,20 @@ class TestRouteReplaySystem(unittest.TestCase):
           lane_y0_m=lane_y0,
           left_road_edge_y5=l_edge, right_road_edge_y5=r_edge,
           left_road_edge_std=l_std, right_road_edge_std=r_std,
+          left_road_edge_open_delta=0.5 if use_edge_open else None,
+          right_road_edge_open_delta=_corner_edge_open_delta(world_e, world_n) if use_edge_open else None,
+          vision_fp=_spatial_vision_fp(world_e, world_n) if use_vision_fp else None,
         ))
+        if mode != "off" and not cmd.suppress_stage2:
+          suppress_always = False
         if mode == "shadow" and (cmd.override_active or cmd.hold_blinker_lat):
           shadow_actuated = True
+        if cmd.phase == RouteReplayPhase.APPROACH and cmd.desire_dir != TurnDirection.none:
+          approach_desires_seen.add(cmd.turn_id)
         if cmd.phase == RouteReplayPhase.TRACKING:
           tracked_turns.add(cmd.turn_id)
+          lat_bias_hist[cmd.turn_id] = cmd.lat_bias_m
+          lon_bias_hist[cmd.turn_id] = cmd.lon_bias_m
           # Measure TRUE world CTE against the ground-truth turn curve (unshifted)
           t_obj = route.turns[cmd.turn_id]
           te, tn = latlon_to_enu(enu_to_latlon(e, n, route.origin_lat, route.origin_lon)[0],
@@ -310,9 +373,14 @@ class TestRouteReplaySystem(unittest.TestCase):
         "tracked": tracked_turns,
         "done": done_turns,
         "desires": desires_seen,
+        "approach_desires": approach_desires_seen,
+        "suppress_always": suppress_always,
         "yielded": yielded_reasons,
         "max_world_cte_m": max_cte_during_tracking,
         "per_turn_cte": per_turn_cte,
+        "lat_bias": lat_bias_hist,
+        "lon_bias": lon_bias_hist,
+        "final_route": ctrl.route,
         "shadow_actuated": shadow_actuated,
         "did_wait": did_wait,
       }
@@ -361,7 +429,9 @@ class TestRouteReplaySystem(unittest.TestCase):
     res_sh = self._run_closed_loop_commute(mode="shadow")
     assert res_sh["shadow_actuated"] is False
     assert res_sh["tracked"] == {0, 1}
-    assert res_sh["desires"] == {0, 1}
+    assert res_sh["desires"] == set()
+    assert res_sh["approach_desires"] == set()
+    assert res_sh["suppress_always"] is True
 
     res_ov = self._run_closed_loop_commute(mode="auto", trigger_driver_override_turn0=True)
     assert "driver_override" in res_ov["yielded"]
@@ -372,6 +442,144 @@ class TestRouteReplaySystem(unittest.TestCase):
 
     res_bsm = self._run_closed_loop_commute(mode="auto", blindspot_turn0=True)
     assert 0 not in res_bsm["tracked"] and 0 not in res_bsm["done"]
+
+  def test_phase1_no_desire_leak_and_stage2_suppression(self):
+    for m in ("shadow", "blinker", "auto"):
+      res = self._run_closed_loop_commute(mode=m)
+      assert res["approach_desires"] == set(), f"{m} leaked Desire during APPROACH"
+      assert res["suppress_always"] is True
+
+    with tempfile.TemporaryDirectory() as tmp:
+      dpath = Path(tmp) / "route_replay_desire.json"
+      # Even with stage2 enabled, suppress_stage2=True keeps Stage 2 blinker turns silent
+      write_replay_desire_snapshot(TurnDirection.none, False, now=100.0, path=dpath, suppress_stage2=True)
+      d_dir, sup = read_replay_desire_state(dpath, max_age_s=0.75, now=100.1)
+      assert d_dir == TurnDirection.none and sup is True
+
+      dh = DesireHelper()
+      ctrl = LaneTurnController(dh, replay_desire_path=dpath)
+      ctrl.enabled = True
+      ctrl.stage2_desire_enabled = True
+      ctrl.lane_turn_value = 8.9
+      with mock.patch("time.monotonic", return_value=100.1):
+        ctrl.update_lane_turn(blindspot_left=False, blindspot_right=False, left_blinker=False, right_blinker=True, v_ego=5.0)
+      assert ctrl.get_turn_direction() == TurnDirection.none
+
+      # Once Replay turns off (suppress_stage2=False), Stage 2 can emit normally
+      write_replay_desire_snapshot(TurnDirection.none, False, now=101.0, path=dpath, suppress_stage2=False)
+      with mock.patch("time.monotonic", return_value=101.1):
+        ctrl.update_lane_turn(blindspot_left=False, blindspot_right=False, left_blinker=False, right_blinker=True, v_ego=5.0)
+      assert ctrl.get_turn_direction() == TurnDirection.turnRight
+
+  def test_phase2_camera_vision_fp_2d_bias_cancellation(self):
+    # Simultaneous lateral (+2.0 m E) AND longitudinal (+2.5 m N on Turn 0 -> GPS is 2.5 m ahead of car!) drift
+    res_pos = self._run_closed_loop_commute(
+      mode="auto", gps_bias_east_m=2.0, gps_bias_north_m=2.5, use_vision_fp=True,
+    )
+    assert res_pos["done"] == {0, 1}, res_pos
+    assert res_pos["lon_bias"][0] > 1.5, res_pos["lon_bias"]
+    assert res_pos["lat_bias"][0] > 1.4, res_pos["lat_bias"]
+    assert res_pos["per_turn_cte"][0] < 0.35, res_pos
+
+    # Negative simultaneous drift (-1.8 m lateral N & -2.5 m longitudinal E on Turn 1!)
+    res_neg = self._run_closed_loop_commute(
+      mode="auto", gps_bias_east_m=-2.5, gps_bias_north_m=-1.8, use_vision_fp=True,
+    )
+    assert res_neg["done"] == {0, 1}, res_neg
+    assert res_neg["lon_bias"][1] < -1.5, res_neg["lon_bias"]
+    assert res_neg["per_turn_cte"][1] < 0.35, res_neg
+
+  def test_phase2_road_edge_opening_fallback_longitudinal_bias(self):
+    # +2.0 m longitudinal North drift on Turn 0 without vision keyframes -> roadEdges corner opening catches it!
+    res = self._run_closed_loop_commute(
+      mode="auto", gps_bias_east_m=0.0, gps_bias_north_m=2.0,
+      use_vision_fp=False, use_edge_open=True, unmarked_approach=True,
+    )
+    assert res["done"] == {0, 1}, res
+    assert res["lon_bias"][0] > 1.0, res["lon_bias"]
+    assert res["per_turn_cte"][0] < 0.45, res
+
+  def test_phase2_multipass_refinement_and_se2_perpendicular_graph(self):
+    raw = _simulate_commute_samples(self.REF_LAT, self.REF_LON, include_vision=True)
+    route = build_recorded_route(raw, name="home -> work")
+    assert route is not None and len(route.turns) == 2
+
+    # 1. Single-turn pass refinement converges biased Turn 0 anchor & rejects >3 m outlier
+    t0 = route.turns[0]
+    bad_lat, bad_lon = enu_to_latlon(-2.0, +1.5, t0.anchor_lat, t0.anchor_lon)
+    biased_t0 = build_recorded_route(raw, name="tmp")
+    assert biased_t0 is not None
+    # Synthesize shifted Turn 0 at (-2.0, +1.5) relative to truth -> true pass sees shift=(+2.0, -1.5)
+    t0_bad = type(t0)(**{**t0.__dict__, "anchor_lat": bad_lat, "anchor_lon": bad_lon})
+    clean_samples = []
+    for k in range(25):
+      clean_samples.append({
+        "phase": "APPROACH",
+        "ego_e": 2.0, "ego_n": -1.5,
+        "shift_e": 2.0, "shift_n": -1.5,
+        "s_rel_cal": -10.0 + 0.5 * k,
+        "heading_deg": t0.in_heading_deg if k < 15 else (t0.in_heading_deg + 9.0 * (k - 14)),
+        "hacc_m": 0.4,
+        "lane_y0_m": 0.0,
+        "edge_side_y5_m": 2.0,
+        "edge_std": 0.6,
+        "vis_fp": t0.approach_vis_fps[len(t0.approach_vis_fps) // 2] if t0.approach_vis_fps else None,
+      })
+    refined = refine_turn_from_pass(t0_bad, clean_samples)
+    assert refined is not None and refined.cal_passes == 2
+    rem_e, rem_n = latlon_to_enu(refined.anchor_lat, refined.anchor_lon, t0.anchor_lat, t0.anchor_lon)
+    assert math.hypot(rem_e, rem_n) < 1.35  # moved halfway (-2.0, +1.5) -> (-1.0, +0.75)
+
+    # Outlier pass (> 3.0 m) rejected safely
+    bad_samples = [{**s, "shift_e": 6.0, "shift_n": -4.0} for s in clean_samples]
+    assert refine_turn_from_pass(t0_bad, bad_samples) is None
+
+    # 2. Perpendicular-leg SE(2) pose-graph refinement:
+    # Turn 0 goes North (0 deg), Turn 1 goes East (90 deg). Inject +1.5 m North longitudinal error on Turn 0 ONLY.
+    # Unbiased odometry + Turn 1 lateral lock pulls Turn 0 South by -1.5 m (< 0.25 m residual!).
+    err_lat0, err_lon0 = enu_to_latlon(0.0, 1.5, route.turns[0].anchor_lat, route.turns[0].anchor_lon)
+    t0_lon_err = type(t0)(**{**route.turns[0].__dict__, "anchor_lat": err_lat0, "anchor_lon": err_lon0})
+    corrupted_route = type(route)(**{**route.__dict__, "turns": (t0_lon_err, route.turns[1])})
+    true_de, true_dn = latlon_to_enu(route.turns[1].anchor_lat, route.turns[1].anchor_lon, t0_lon_err.anchor_lat, t0_lon_err.anchor_lon)
+    true_world_delta_e, true_world_delta_n = latlon_to_enu(route.turns[1].anchor_lat, route.turns[1].anchor_lon, route.turns[0].anchor_lat, route.turns[0].anchor_lon)
+    # odom_delta - map_delta = true_world_delta - current_corrupted_map_delta = (0, +1.5)
+    solved = calibrate_route_se2_graph(
+      corrupted_route,
+      leg_lat_obs={0: (0.0, 0.35), 1: (0.0, 0.25)},
+      inter_turn_odom_deltas={(0, 1): (true_world_delta_e - true_de, true_world_delta_n - true_dn, 0.25)},
+      gps_prior_sigma_m=5.0,
+    )
+    res_e, res_n = latlon_to_enu(solved.turns[0].anchor_lat, solved.turns[0].anchor_lon, route.turns[0].anchor_lat, route.turns[0].anchor_lon)
+    assert math.hypot(res_e, res_n) < 0.25, (res_e, res_n)
+
+  def test_vision_fp_compression_and_publisher_gate(self):
+    v = np.linspace(-1.0, 1.0, 512, dtype=np.float32)
+    fp1 = compress_vision_hidden_state(v)
+    fp2 = compress_vision_hidden_state(v * 2.5)
+    assert fp1 is not None and fp2 is not None and len(fp1) == 32
+    assert cosine_similarity_int8(fp1, fp2) > 0.999
+
+    v_orth = np.sin(np.arange(512, dtype=np.float32) * 0.7)
+    fp_o = compress_vision_hidden_state(v_orth)
+    assert fp_o is not None and abs(cosine_similarity_int8(fp1, fp_o)) < 0.45
+
+    with tempfile.TemporaryDirectory() as tmp:
+      spath = Path(tmp) / "state.json"
+      fpath = Path(tmp) / "fp.json"
+      save_replay_state({"mode": "off", "recording": False}, spath)
+      pub = VisionFingerprintPublisher(fp_path=fpath, state_path=spath, period_s=0.05, state_poll_s=0.0)
+      assert pub.maybe_publish(v, now=10.0) is False
+      assert not fpath.exists()
+
+      save_replay_state({"mode": "shadow", "recording": False}, spath)
+      assert pub.maybe_publish(v, now=11.0) is True
+      got = read_replay_vision_fp(fpath, max_age_s=1.0, now=11.2)
+      assert got == fp1
+
+    # Featureless uniform wall keys must be rejected by match_vision_keyframes
+    uniform_fp = tuple([12] * 32)
+    m_s, _ = match_vision_keyframes(uniform_fp, -10.0, [-15.0, -13.0, -11.0, -9.0, -7.0], [uniform_fp] * 5)
+    assert m_s is None
 
   def test_blinker_mode_never_turns_without_blinker_and_off_route_safe(self):
     raw = _simulate_commute_samples(self.REF_LAT, self.REF_LON)

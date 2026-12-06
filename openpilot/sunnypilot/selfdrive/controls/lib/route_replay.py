@@ -16,7 +16,7 @@ and replays turns safely under lateral-only MADS control:
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 import json
 import math
@@ -35,6 +35,11 @@ from openpilot.sunnypilot.selfdrive.controls.lib.map_road_graph import (
   latlon_to_enu,
   wrap_deg,
   wrap_rad,
+)
+from openpilot.sunnypilot.selfdrive.controls.lib.route_replay_vision import (
+  average_vision_fps,
+  match_edge_opening_profile,
+  match_vision_keyframes,
 )
 
 TurnDirection = custom.ModelDataV2SP.TurnDirection
@@ -55,6 +60,7 @@ DEFAULT_STATE: dict[str, Any] = {
   "recording_name": "home -> work",
   "selected_route_id": "",
   "save_seq": 0,
+  "auto_calibrate": True,
 }
 
 
@@ -94,12 +100,14 @@ def write_replay_hud_snapshot(payload: dict[str, Any], path: Path = ROUTE_REPLAY
 
 
 def write_replay_desire_snapshot(direction: TurnDirection, active: bool, now: float | None = None,
-                                 path: Path = ROUTE_REPLAY_DESIRE_PATH) -> None:
+                                 path: Path = ROUTE_REPLAY_DESIRE_PATH,
+                                 suppress_stage2: bool = False) -> None:
   dir_name = "turnRight" if direction == TurnDirection.turnRight else ("turnLeft" if direction == TurnDirection.turnLeft else "none")
   payload = {
     "t": round(time.monotonic() if now is None else float(now), 3),
     "active": bool(active and dir_name != "none"),
     "direction": dir_name,
+    "suppress_stage2": bool(suppress_stage2),
   }
   try:
     _atomic_write_json(path, payload)
@@ -107,27 +115,37 @@ def write_replay_desire_snapshot(direction: TurnDirection, active: bool, now: fl
     pass
 
 
-def read_replay_desire_direction(path: Path = ROUTE_REPLAY_DESIRE_PATH,
-                                 max_age_s: float = 0.75,
-                                 now: float | None = None) -> TurnDirection:
+def read_replay_desire_state(path: Path = ROUTE_REPLAY_DESIRE_PATH,
+                             max_age_s: float = 0.75,
+                             now: float | None = None) -> tuple[TurnDirection, bool]:
   try:
     if not path.exists():
-      return TurnDirection.none
+      return TurnDirection.none, False
     data = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(data, dict) or not data.get("active"):
-      return TurnDirection.none
+    if not isinstance(data, dict):
+      return TurnDirection.none, False
     t_pub = float(data.get("t", -math.inf))
     cur_t = time.monotonic() if now is None else float(now)
     if not math.isfinite(t_pub) or (cur_t - t_pub) > max_age_s or (t_pub - cur_t) > 5.0:
-      return TurnDirection.none
+      return TurnDirection.none, False
+    suppress = bool(data.get("suppress_stage2", False))
+    if not data.get("active"):
+      return TurnDirection.none, suppress
     d = str(data.get("direction", "none"))
     if d == "turnRight":
-      return TurnDirection.turnRight
+      return TurnDirection.turnRight, suppress
     if d == "turnLeft":
-      return TurnDirection.turnLeft
+      return TurnDirection.turnLeft, suppress
+    return TurnDirection.none, suppress
   except Exception:
     pass
-  return TurnDirection.none
+  return TurnDirection.none, False
+
+
+def read_replay_desire_direction(path: Path = ROUTE_REPLAY_DESIRE_PATH,
+                                 max_age_s: float = 0.75,
+                                 now: float | None = None) -> TurnDirection:
+  return read_replay_desire_state(path=path, max_age_s=max_age_s, now=now)[0]
 
 
 def load_replay_state(state_path: Path = DEFAULT_STATE_PATH) -> dict[str, Any]:
@@ -143,6 +161,7 @@ def load_replay_state(state_path: Path = DEFAULT_STATE_PATH) -> dict[str, Any]:
         out["recording_name"] = name or "home -> work"
         out["selected_route_id"] = str(raw.get("selected_route_id", "")).strip()
         out["save_seq"] = int(raw.get("save_seq", 0))
+        out["auto_calibrate"] = bool(raw.get("auto_calibrate", True))
   except Exception:
     pass
   return out
@@ -156,6 +175,7 @@ def save_replay_state(state: dict[str, Any], state_path: Path = DEFAULT_STATE_PA
   clean["recording_name"] = str(state.get("recording_name", "home -> work")).strip() or "home -> work"
   clean["selected_route_id"] = str(state.get("selected_route_id", "")).strip()
   clean["save_seq"] = int(state.get("save_seq", 0))
+  clean["auto_calibrate"] = bool(state.get("auto_calibrate", True))
   _atomic_write_json(state_path, clean)
   return clean
 
@@ -184,6 +204,7 @@ def list_saved_routes(routes_dir: Path = DEFAULT_ROUTES_DIR) -> list[dict[str, A
         "created_at": float(raw.get("created_at", p.stat().st_mtime)),
         "total_distance_m": float(raw.get("total_distance_m", 0.0)),
         "n_turns": len(raw.get("turns", [])),
+        "cal_passes": max(1, int(raw.get("cal_passes", 1))),
         "path": str(p),
       })
     except Exception:
@@ -325,6 +346,11 @@ class RecordedTurn:
   pts_v_ms: tuple[float, ...]
   approach_lane_y0_m: float | None = None
   approach_edge_side_y5_m: float | None = None
+  approach_vis_s: tuple[float, ...] = ()
+  approach_vis_fps: tuple[tuple[int, ...], ...] = ()
+  approach_edge_s: tuple[float, ...] = ()
+  approach_edge_delta: tuple[float, ...] = ()
+  cal_passes: int = 1
 
   def to_dict(self) -> dict[str, Any]:
     return {
@@ -350,6 +376,11 @@ class RecordedTurn:
       "pts_v_ms": [round(x, 2) for x in self.pts_v_ms],
       "approach_lane_y0_m": round(self.approach_lane_y0_m, 3) if self.approach_lane_y0_m is not None else None,
       "approach_edge_side_y5_m": round(self.approach_edge_side_y5_m, 3) if self.approach_edge_side_y5_m is not None else None,
+      "approach_vis_s": [round(x, 2) for x in self.approach_vis_s],
+      "approach_vis_fps": [list(fp) for fp in self.approach_vis_fps],
+      "approach_edge_s": [round(x, 2) for x in self.approach_edge_s],
+      "approach_edge_delta": [round(x, 3) for x in self.approach_edge_delta],
+      "cal_passes": int(self.cal_passes),
     }
 
   @classmethod
@@ -358,6 +389,12 @@ class RecordedTurn:
       n = len(d["pts_e"])
       if n < 8:
         return None
+      raw_vs = d.get("approach_vis_s", ()) or ()
+      raw_vf = d.get("approach_vis_fps", ()) or ()
+      nv = min(len(raw_vs), len(raw_vf))
+      raw_es = d.get("approach_edge_s", ()) or ()
+      raw_ed = d.get("approach_edge_delta", ()) or ()
+      ne = min(len(raw_es), len(raw_ed))
       return cls(
         turn_id=int(d["turn_id"]),
         side=int(d["side"]),
@@ -381,6 +418,11 @@ class RecordedTurn:
         pts_v_ms=tuple(float(x) for x in d["pts_v_ms"]),
         approach_lane_y0_m=float(d["approach_lane_y0_m"]) if d.get("approach_lane_y0_m") is not None else None,
         approach_edge_side_y5_m=float(d["approach_edge_side_y5_m"]) if d.get("approach_edge_side_y5_m") is not None else None,
+        approach_vis_s=tuple(float(raw_vs[i]) for i in range(nv)),
+        approach_vis_fps=tuple(tuple(int(v) for v in raw_vf[i]) for i in range(nv)),
+        approach_edge_s=tuple(float(raw_es[i]) for i in range(ne)),
+        approach_edge_delta=tuple(float(raw_ed[i]) for i in range(ne)),
+        cal_passes=max(1, int(d.get("cal_passes", 1))),
       )
     except Exception:
       return None
@@ -468,6 +510,7 @@ class RecordedRoute:
   pts_v_ms: tuple[float, ...]
   pts_kappa: tuple[float, ...]
   turns: tuple[RecordedTurn, ...]
+  cal_passes: int = 1
 
   def to_dict(self) -> dict[str, Any]:
     return {
@@ -487,6 +530,7 @@ class RecordedRoute:
       "pts_v_ms": [round(x, 2) for x in self.pts_v_ms],
       "pts_kappa": [round(x, 4) for x in self.pts_kappa],
       "turns": [t.to_dict() for t in self.turns],
+      "cal_passes": int(self.cal_passes),
     }
 
   @classmethod
@@ -528,6 +572,7 @@ class RecordedRoute:
         pts_v_ms=tuple(float(x) for x in d["pts_v_ms"]),
         pts_kappa=tuple(float(x) for x in d["pts_kappa"]),
         turns=tuple(turns),
+        cal_passes=max(1, int(d.get("cal_passes", 1))),
       )
     except Exception:
       return None
@@ -537,7 +582,7 @@ class RecordedRoute:
                  max_dist_m: float = 15.0,
                  max_hdg_deg: float = 35.0,
                  allow_global_fallback: bool = True) -> tuple[int, float, float, float] | None:
-    """Match (lat, lon, heading_deg) onto recorded route polyline.
+    """Match (lat, lon, heading_deg) onto recorded route polyline with sub-meter s interpolation.
 
     Returns (idx, s_route, dist_m, signed_cte_m) or None.
     Uses bounded forward hysteresis around `prev_idx` when localized to avoid
@@ -548,25 +593,27 @@ class RecordedRoute:
       return None
     ego_e, ego_n = latlon_to_enu(lat, lon, self.origin_lat, self.origin_lon)
 
-    def _search_range(lo: int, hi: int) -> tuple[int, float, float] | None:
+    def _search_range(lo: int, hi: int) -> tuple[int, float, float, float] | None:
       best_i = -1
       best_d = max_dist_m
       best_cte = 0.0
+      best_frac = 0.0
       for i in range(lo, hi):
         dh = abs(wrap_deg(self.pts_hdg_deg[i] - heading_deg))
         if dh > max_hdg_deg:
           continue
-        d, _, _, _ = _seg_project(ego_e, ego_n, self.pts_e[i], self.pts_n[i], self.pts_e[i + 1], self.pts_n[i + 1])
+        d, t_seg, _, _ = _seg_project(ego_e, ego_n, self.pts_e[i], self.pts_n[i], self.pts_e[i + 1], self.pts_n[i + 1])
         if d < best_d:
           best_d = d
           best_i = i
+          best_frac = t_seg
           hr = math.radians(self.pts_hdg_deg[i])
           best_cte = (ego_e - self.pts_e[i]) * math.cos(hr) - (ego_n - self.pts_n[i]) * math.sin(hr)
       if best_i < 0:
         return None
-      return best_i, best_d, best_cte
+      return best_i, best_d, best_cte, best_frac
 
-    res: tuple[int, float, float] | None = None
+    res: tuple[int, float, float, float] | None = None
     if prev_idx is not None:
       lo = max(0, prev_idx - 12)
       hi = min(n - 1, prev_idx + 55)
@@ -578,8 +625,11 @@ class RecordedRoute:
 
     if res is None:
       return None
-    idx, dist_m, cte_m = res
-    return idx, self.pts_s[idx], dist_m, cte_m
+    idx, dist_m, cte_m, frac = res
+    s_exact = self.pts_s[idx]
+    if idx + 1 < len(self.pts_s):
+      s_exact = self.pts_s[idx] + frac * (self.pts_s[idx + 1] - self.pts_s[idx])
+    return idx, s_exact, dist_m, cte_m
 
 
 def _median_or_none(vals: list[float | None]) -> float | None:
@@ -714,9 +764,9 @@ def build_recorded_route(
       j = i
       while j + 1 < n_1m and abs(kappa_1m[j + 1]) >= 0.010 and (kappa_1m[j + 1] * sign) >= 0:
         j += 1
-      # Expand left to tail >= 0.010 of same sign
+      # Expand left tightly (>= 0.018) so turn anchor matches real steering turn-in
       ls = i
-      while ls - 1 >= 0 and abs(kappa_1m[ls - 1]) >= 0.010 and (kappa_1m[ls - 1] * sign) >= 0:
+      while ls - 1 >= 0 and abs(kappa_1m[ls - 1]) >= 0.018 and (kappa_1m[ls - 1] * sign) >= 0:
         ls -= 1
       raw_segs.append((ls, j, sign))
       i = j + 1
@@ -779,6 +829,39 @@ def build_recorded_route(
 
     app_lane_y0 = _median_or_none(lane_vals)
     app_edge_y5 = _median_or_none(edge_vals)
+
+    # Bin approach visual scene fingerprints [-24 m, -2 m] and same-side road-edge opening [-16 m, +1 m]
+    vis_s_list: list[float] = []
+    vis_fps_list: list[tuple[int, ...]] = []
+    for target_m in range(-24, -1):
+      best_k = -1
+      best_dt = 0.65
+      for k, sf in enumerate(s_filt):
+        s_rel = sf - s_entry
+        if abs(s_rel - target_m) < best_dt and filtered[k].get("vis_fp") is not None:
+          best_dt = abs(s_rel - target_m)
+          best_k = k
+      if best_k >= 0:
+        vis_s_list.append(round(s_filt[best_k] - s_entry, 2))
+        vis_fps_list.append(tuple(int(v) for v in filtered[best_k]["vis_fp"]))
+
+    edge_s_list: list[float] = []
+    edge_d_list: list[float] = []
+    e_key = "edge_open_r" if side == 1 else "edge_open_l"
+    estd_key = "right_edge_std" if side == 1 else "left_edge_std"
+    for target_m in range(-16, 2):
+      best_k = -1
+      best_dt = 0.65
+      for k, sf in enumerate(s_filt):
+        s_rel = sf - s_entry
+        ev = filtered[k].get(e_key)
+        estd = filtered[k].get(estd_key, 99.0)
+        if abs(s_rel - target_m) < best_dt and ev is not None and estd is not None and float(estd) <= 1.8:
+          best_dt = abs(s_rel - target_m)
+          best_k = k
+      if best_k >= 0:
+        edge_s_list.append(round(s_filt[best_k] - s_entry, 2))
+        edge_d_list.append(round(float(filtered[best_k][e_key]), 3))
 
     # Extract dense 0.25 m turn polyline in anchor ENU frame
     ax0, ay0 = xy_1m[ls]
@@ -848,11 +931,16 @@ def build_recorded_route(
       pts_v_ms=tuple(t_v),
       approach_lane_y0_m=app_lane_y0,
       approach_edge_side_y5_m=app_edge_y5,
+      approach_vis_s=tuple(vis_s_list),
+      approach_vis_fps=tuple(vis_fps_list),
+      approach_edge_s=tuple(edge_s_list),
+      approach_edge_delta=tuple(edge_d_list),
+      cal_passes=1,
     ))
 
   route_id = _sanitize_route_id(name, created)
   return RecordedRoute(
-    version=1,
+    version=2,
     route_id=route_id,
     name=name,
     created_at=created,
@@ -868,6 +956,7 @@ def build_recorded_route(
     pts_v_ms=tuple(v_1m),
     pts_kappa=tuple(kappa_1m),
     turns=tuple(turns),
+    cal_passes=1,
   )
 
 
@@ -912,7 +1001,10 @@ class RouteRecorder:
            hacc_m: float, v_ego: float, yaw_rate_rad_s: float, current_curvature: float,
            lane_y0_m: float | None = None,
            left_edge_y5: float = -10.0, right_edge_y5: float = 10.0,
-           left_edge_std: float = 10.0, right_edge_std: float = 10.0) -> None:
+           left_edge_std: float = 10.0, right_edge_std: float = 10.0,
+           left_edge_open_delta: float | None = None,
+           right_edge_open_delta: float | None = None,
+           vision_fp: tuple[int, ...] | None = None) -> None:
     if not self.active or not pose_valid or hacc_m > 4.5:
       return
     if not (math.isfinite(rear_lat) and math.isfinite(rear_lon) and math.isfinite(heading_deg)):
@@ -958,6 +1050,9 @@ class RouteRecorder:
         "right_edge_y5": right_edge_y5,
         "left_edge_std": left_edge_std,
         "right_edge_std": right_edge_std,
+        "edge_open_l": left_edge_open_delta,
+        "edge_open_r": right_edge_open_delta,
+        "vis_fp": list(vision_fp) if vision_fp is not None else None,
       })
 
   def stop_and_save(self, on_saved: Any = None) -> RecordedRoute | None:
@@ -992,7 +1087,7 @@ class RouteReplayConfig:
   max_route_dist_m: float = 15.0
   max_route_hdg_deg: float = 35.0
   approach_lookahead_m: float = 35.0
-  entry_lead_m: float = 1.6
+  entry_lead_m: float = 0.5
   desire_lookahead_m: float = 28.0
 
   v_approach_max_ms: float = 8.5      # 30.6 km/h
@@ -1000,19 +1095,27 @@ class RouteReplayConfig:
   v_track_abort_ms: float = 9.0       # 32.4 km/h
   v_standstill_ms: float = 0.40       # 1.4 km/h
 
-  # Online GNSS lateral bias cancellation during straight approach
+  # Online 2D GNSS lateral + longitudinal camera calibration during straight approach
   max_lat_bias_m: float = 3.5
   bias_alpha: float = 0.08
+  max_lon_bias_m: float = 3.5
+  lon_bias_alpha: float = 0.14
+  lon_bias_max_step_m: float = 0.35
+  vision_search_window_m: float = 5.0
+  vision_min_sim: float = 0.72
+  vision_min_margin: float = 0.05
 
   # Bounded complementary GNSS fusion during anchor-locked SE(2) TRACKING
   max_gnss_corr_hacc_m: float = 1.2
   max_gnss_corr_jump_m: float = 1.5
   gnss_corr_gain: float = 0.35
 
-  # Pure-Pursuit + Feedforward + Stanley tracking gains
+  # Pure-Pursuit + Feedforward + Stanley tracking gains (with anti-corner-cutting entry blend)
   pp_min_lookahead_m: float = 3.0
   pp_lookahead_gain_s: float = 0.30
   pp_max_lookahead_m: float = 6.5
+  entry_pp_blend_m: float = 3.5
+  entry_ff_weight: float = 0.65
   ff_preview_m: float = 1.0
   ff_weight: float = 0.50
   steer_gain_ff_comp: float = 1.10
@@ -1067,6 +1170,9 @@ class RouteReplayObservation:
   right_road_edge_y5: float = 10.0
   left_road_edge_std: float = 10.0
   right_road_edge_std: float = 10.0
+  left_road_edge_open_delta: float | None = None
+  right_road_edge_open_delta: float | None = None
+  vision_fp: tuple[int, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -1083,12 +1189,208 @@ class RouteReplayCommand:
   dist_to_entry_m: float = 0.0
   cte_m: float = 0.0
   lat_bias_m: float = 0.0
+  lon_bias_m: float = 0.0
   total_yaw_deg: float = 0.0
   hud_ego_pts: tuple[tuple[float, float], ...] = ()
   rec_distance_m: float = 0.0
   rec_turns: int = 0
   route_name: str = ""
   route_id: str = ""
+  suppress_stage2: bool = False
+  cal_passes: int = 1
+
+
+def _solve_linear_spd(A: list[list[float]], b: list[float]) -> list[float] | None:
+  """Solve dense symmetric linear system Ax = b via Gaussian elimination with partial pivoting."""
+  n = len(b)
+  if n == 0 or len(A) != n:
+    return []
+  M = [list(map(float, A[i])) + [float(b[i])] for i in range(n)]
+  for col in range(n):
+    piv = max(range(col, n), key=lambda r: abs(M[r][col]))
+    if abs(M[piv][col]) < 1e-9 or not math.isfinite(M[piv][col]):
+      return None
+    if piv != col:
+      M[col], M[piv] = M[piv], M[col]
+    inv = 1.0 / M[col][col]
+    for r in range(col + 1, n):
+      factor = M[r][col] * inv
+      if factor == 0.0:
+        continue
+      for c in range(col, n + 1):
+        M[r][c] -= factor * M[col][c]
+
+  x = [0.0] * n
+  for r in range(n - 1, -1, -1):
+    s = M[r][n] - sum(M[r][c] * x[c] for c in range(r + 1, n))
+    val = s / M[r][r]
+    if not math.isfinite(val):
+      return None
+    x[r] = val
+  return x
+
+
+def calibrate_route_se2_graph(
+  route: RecordedRoute,
+  leg_lat_obs: dict[int, tuple[float, float]] | None = None,
+  inter_turn_odom_deltas: dict[tuple[int, int], tuple[float, float, float]] | None = None,
+  *,
+  gps_prior_sigma_m: float = 1.5,
+  max_shift_m: float = 2.5,
+) -> RecordedRoute:
+  """Refine per-turn map anchors globally by fusing perpendicular camera normal constraints + SE(2) odometry."""
+  turns = list(route.turns)
+  m = len(turns)
+  if m == 0:
+    return route
+
+  dim = 2 * m
+  A = [[0.0] * dim for _ in range(dim)]
+  b = [0.0] * dim
+
+  w_gps = 1.0 / max(gps_prior_sigma_m * gps_prior_sigma_m, 1e-4)
+  for i in range(dim):
+    A[i][i] += w_gps
+
+  if leg_lat_obs:
+    for tid, (lat_corr, sigma_lat) in leg_lat_obs.items():
+      if not (0 <= tid < m) or not math.isfinite(lat_corr) or not math.isfinite(sigma_lat) or sigma_lat <= 0.0:
+        continue
+      w = 1.0 / max(sigma_lat * sigma_lat, 1e-4)
+      th = math.radians(turns[tid].in_heading_deg)
+      ne = math.cos(th)
+      nn = -math.sin(th)
+      idx = 2 * tid
+      A[idx][idx] += w * ne * ne
+      A[idx][idx + 1] += w * ne * nn
+      A[idx + 1][idx] += w * ne * nn
+      A[idx + 1][idx + 1] += w * nn * nn
+      b[idx] += w * ne * lat_corr
+      b[idx + 1] += w * nn * lat_corr
+
+  if inter_turn_odom_deltas:
+    for (ti, tj), (err_e, err_n, sigma_odom) in inter_turn_odom_deltas.items():
+      if not (0 <= ti < m and 0 <= tj < m and ti != tj):
+        continue
+      if not (math.isfinite(err_e) and math.isfinite(err_n) and math.isfinite(sigma_odom)) or sigma_odom <= 0.0:
+        continue
+      w = 1.0 / max(sigma_odom * sigma_odom, 1e-4)
+      for coord, err in ((0, err_e), (1, err_n)):
+        ii = 2 * ti + coord
+        jj = 2 * tj + coord
+        A[ii][ii] += w
+        A[jj][jj] += w
+        A[ii][jj] -= w
+        A[jj][ii] -= w
+        b[ii] -= w * err
+        b[jj] += w * err
+
+  sol = _solve_linear_spd(A, b)
+  if sol is None:
+    return route
+
+  updated_turns: list[RecordedTurn] = []
+  for tid, turn in enumerate(turns):
+    de = float(sol[2 * tid])
+    dn = float(sol[2 * tid + 1])
+    norm = math.hypot(de, dn)
+    if norm > max_shift_m and norm > 1e-6:
+      scale = max_shift_m / norm
+      de *= scale
+      dn *= scale
+    if norm < 1e-4:
+      updated_turns.append(turn)
+      continue
+    new_lat, new_lon = enu_to_latlon(de, dn, turn.anchor_lat, turn.anchor_lon)
+    updated_turns.append(replace(turn, anchor_lat=new_lat, anchor_lon=new_lon))
+
+  return replace(route, turns=tuple(updated_turns))
+
+
+def refine_turn_from_pass(
+  turn: RecordedTurn,
+  pass_samples: list[dict[str, Any]],
+  *,
+  max_anchor_shift_m: float = 2.5,
+  max_med_hacc_m: float = 2.5,
+) -> RecordedTurn | None:
+  """Update a RecordedTurn with a clean repeat pass (anchor Consensus, vision keyframes, edge anchors)."""
+  if len(pass_samples) < 10:
+    return None
+
+  haccs = sorted(float(s["hacc_m"]) for s in pass_samples if s.get("hacc_m") is not None and math.isfinite(float(s["hacc_m"])))
+  if not haccs or haccs[len(haccs) // 2] > max_med_hacc_m:
+    return None
+
+  hdgs = [float(s["heading_deg"]) for s in pass_samples if s.get("heading_deg") is not None and math.isfinite(float(s["heading_deg"]))]
+  if len(hdgs) < 6:
+    return None
+  hdg_sweep = sum(wrap_deg(hdgs[k] - hdgs[k - 1]) for k in range(1, len(hdgs)))
+  if abs(hdg_sweep - turn.delta_heading_deg) > 25.0:
+    return None
+
+  # Prefer calibrated approach shift vectors (ego_gps - true_map); fallback to track-vs-path ENU offset
+  app_se = [float(s["shift_e"]) for s in pass_samples if s.get("phase") == "APPROACH" and s.get("shift_e") is not None]
+  app_sn = [float(s["shift_n"]) for s in pass_samples if s.get("phase") == "APPROACH" and s.get("shift_n") is not None]
+  if app_se and app_sn:
+    de_raw = sorted(app_se)[len(app_se) // 2]
+    dn_raw = sorted(app_sn)[len(app_sn) // 2]
+  else:
+    track_se = [float(s["track_err_e"]) for s in pass_samples if s.get("track_err_e") is not None]
+    track_sn = [float(s["track_err_n"]) for s in pass_samples if s.get("track_err_n") is not None]
+    if not track_se or not track_sn:
+      return None
+    de_raw = sorted(track_se)[len(track_se) // 2]
+    dn_raw = sorted(track_sn)[len(track_sn) // 2]
+
+  if not (math.isfinite(de_raw) and math.isfinite(dn_raw)):
+    return None
+  if math.hypot(de_raw, dn_raw) > max_anchor_shift_m:
+    return None
+
+  new_passes = min(turn.cal_passes + 1, 999)
+  w = 1.0 / float(min(new_passes, 8))
+  new_lat, new_lon = enu_to_latlon(w * de_raw, w * dn_raw, turn.anchor_lat, turn.anchor_lon)
+
+  # Refine vision lane center & side road-edge approach baselines when valid on approach
+  app_lanes = [float(s["lane_y0_m"]) for s in pass_samples
+               if s.get("phase") == "APPROACH" and s.get("lane_y0_m") is not None and abs(float(s["lane_y0_m"])) <= 1.2]
+  new_lane_y0 = turn.approach_lane_y0_m
+  if app_lanes:
+    med_lane = sorted(app_lanes)[len(app_lanes) // 2]
+    new_lane_y0 = med_lane if new_lane_y0 is None else ((1.0 - w) * new_lane_y0 + w * med_lane)
+
+  app_edges = [float(s["edge_side_y5_m"]) for s in pass_samples
+               if s.get("phase") == "APPROACH" and s.get("edge_side_y5_m") is not None and float(s.get("edge_std", 99.0)) < 1.5]
+  new_edge_y5 = turn.approach_edge_side_y5_m
+  if app_edges:
+    med_edge = sorted(app_edges)[len(app_edges) // 2]
+    new_edge_y5 = med_edge if new_edge_y5 is None else ((1.0 - w) * new_edge_y5 + w * med_edge)
+
+  # Average matched vision fingerprints using calibrated longitudinal offset s_rel_cal
+  new_vis_fps = list(turn.approach_vis_fps)
+  if turn.approach_vis_s and new_vis_fps:
+    vis_cands = [(float(s["s_rel_cal"]), s["vis_fp"]) for s in pass_samples
+                 if s.get("vis_fp") is not None and s.get("s_rel_cal") is not None]
+    for bi, target_s in enumerate(turn.approach_vis_s):
+      best_fp = None
+      best_d = 0.75
+      for s_cal, fp in vis_cands:
+        if abs(s_cal - target_s) < best_d:
+          best_d = abs(s_cal - target_s)
+          best_fp = fp
+      if best_fp is not None:
+        new_vis_fps[bi] = average_vision_fps(new_vis_fps[bi], best_fp, w)
+
+  return replace(
+    turn,
+    anchor_lat=new_lat,
+    anchor_lon=new_lon,
+    approach_lane_y0_m=new_lane_y0,
+    approach_edge_side_y5_m=new_edge_y5,
+    approach_vis_fps=tuple(tuple(int(v) for v in fp) for fp in new_vis_fps),
+    cal_passes=new_passes,
+  )
 
 
 class RouteReplayController:
@@ -1101,14 +1403,16 @@ class RouteReplayController:
     self.cfg = cfg or RouteReplayConfig()
     self.routes_dir = Path(routes_dir)
     self.state_path = Path(state_path)
+    self._async_io = bool(async_io)
     self.recorder = RouteRecorder(self.routes_dir, async_io=async_io)
 
     self.phase = RouteReplayPhase.OFF
     self.mode = "off"
+    self.auto_calibrate = True
     self.route: RecordedRoute | None = None
     self._loaded_route_id = ""
     self._last_state_poll_t = -math.inf
-    self._last_state_mtime = -1.0
+    self._last_state_sig: tuple[int, int, int] | None = None
     self._cached_state: dict[str, Any] = dict(DEFAULT_STATE)
 
     self._route_idx: int | None = None
@@ -1118,8 +1422,9 @@ class RouteReplayController:
     self._completed_at_s: dict[int, float] = {}
     self._yielded_turn_id: int = -1
 
-    # Online bias & local SE(2) tracking state
+    # Online 2D camera+GPS bias, multi-pass calibration & local SE(2) state
     self._lat_bias_m = 0.0
+    self._lon_bias_m = 0.0
     self._shift_e = 0.0
     self._shift_n = 0.0
     self._track_e = 0.0
@@ -1133,8 +1438,24 @@ class RouteReplayController:
     self._last_hud_pts: tuple[tuple[float, float], ...] = ()
     self._last_saved_callback = None
 
+    self._app_edge_s_hist: list[float] = []
+    self._app_edge_delta_hist: list[float] = []
+    self._pass_buf: list[dict[str, Any]] = []
+    self._pass_last_sample_s: float = -math.inf
+    self._pass_last_track_t: float = -math.inf
+    self._cont_odom_e = 0.0
+    self._cont_odom_n = 0.0
+    self._cont_odom_hdg = 0.0
+    self._cont_odom_init = False
+    self._entry_odom_snapshot: tuple[float, float, float, float] | None = None
+    self._pass_anchor_records: dict[int, tuple[float, float, float, float]] = {}
+    self._cal_save_lock = threading.Lock()
+
   def is_active_mode(self) -> bool:
     return self.mode in ("blinker", "auto") and not self.recorder.active
+
+  def is_recording_or_active(self) -> bool:
+    return bool(self.recorder.active or self.mode != "off")
 
   def set_route(self, route: RecordedRoute | None) -> None:
     self.route = route
@@ -1145,10 +1466,13 @@ class RouteReplayController:
     self._completed_turn_ids.clear()
     self._completed_at_s.clear()
     self._yielded_turn_id = -1
+    self._cont_odom_init = False
+    self._pass_anchor_records.clear()
     self._reset_turn_tracking()
 
   def _reset_turn_tracking(self) -> None:
     self._lat_bias_m = 0.0
+    self._lon_bias_m = 0.0
     self._shift_e = 0.0
     self._shift_n = 0.0
     self._path_idx = 0
@@ -1156,6 +1480,12 @@ class RouteReplayController:
     self._total_yaw_deg = 0.0
     self._hud_pts_s = 0.0
     self._last_hud_pts = ()
+    self._app_edge_s_hist.clear()
+    self._app_edge_delta_hist.clear()
+    self._pass_buf.clear()
+    self._pass_last_sample_s = -math.inf
+    self._pass_last_track_t = -math.inf
+    self._entry_odom_snapshot = None
 
   def sync_state_from_disk(self, now: float) -> dict[str, Any]:
     if (now - self._last_state_poll_t) < 0.50:
@@ -1163,9 +1493,10 @@ class RouteReplayController:
     self._last_state_poll_t = now
     try:
       if self.state_path.exists():
-        mtime = self.state_path.stat().st_mtime
-        if mtime != self._last_state_mtime:
-          self._last_state_mtime = mtime
+        st_stat = self.state_path.stat()
+        sig = (st_stat.st_mtime_ns, st_stat.st_ino, st_stat.st_size)
+        if sig != self._last_state_sig:
+          self._last_state_sig = sig
           st = load_replay_state(self.state_path)
           self._cached_state = st
           self._apply_state(st)
@@ -1180,6 +1511,7 @@ class RouteReplayController:
     if mode_req not in REPLAY_MODES:
       mode_req = "off"
     sel_id = str(st.get("selected_route_id", "")).strip()
+    self.auto_calibrate = bool(st.get("auto_calibrate", True))
 
     if rec_req and not self.recorder.active:
       self.phase = RouteReplayPhase.RECORDING
@@ -1213,6 +1545,7 @@ class RouteReplayController:
            desire_dir: TurnDirection = TurnDirection.none,
            turn_id: int = -1, dist_to_entry_m: float = 0.0,
            cte_m: float = 0.0, hud_pts: tuple[tuple[float, float], ...] = ()) -> RouteReplayCommand:
+    suppress = bool(self.recorder.active or (obs.mode != "off" and self.mode != "off"))
     return RouteReplayCommand(
       phase=self.phase,
       mode=self.mode,
@@ -1226,12 +1559,15 @@ class RouteReplayController:
       dist_to_entry_m=dist_to_entry_m,
       cte_m=cte_m,
       lat_bias_m=self._lat_bias_m,
+      lon_bias_m=self._lon_bias_m,
       total_yaw_deg=self._total_yaw_deg,
       hud_ego_pts=hud_pts,
       rec_distance_m=self.recorder._est_distance_m if self.recorder.active else 0.0,
       rec_turns=self.recorder._est_turns if self.recorder.active else 0,
       route_name=self.route.name if self.route is not None else self.recorder.name,
       route_id=self._loaded_route_id,
+      suppress_stage2=suppress,
+      cal_passes=self.route.cal_passes if self.route is not None else 1,
     )
 
   def _yield_turn(self, obs: RouteReplayObservation, reason: str) -> RouteReplayCommand:
@@ -1251,7 +1587,7 @@ class RouteReplayController:
     if self.route is None:
       return None
     for turn in self.route.turns:
-      # Allow re-arming a completed loop turn once ego passed > 60 m past it
+      # Allow re-arming a completed loop turn once ego passed > 25 m before it
       if turn.turn_id in self._completed_turn_ids:
         if s_route < self._completed_at_s.get(turn.turn_id, -1e9) - 25.0:
           self._completed_turn_ids.discard(turn.turn_id)
@@ -1260,19 +1596,22 @@ class RouteReplayController:
       if turn.turn_id == self._yielded_turn_id:
         continue
       dist = turn.s_route_entry - s_route
-      if -3.0 <= dist <= self.cfg.approach_lookahead_m:
+      # 3.0 m Schmitt-trigger hysteresis once armed avoids APPROACH <-> FOLLOWING_ROUTE chatter
+      max_look = self.cfg.approach_lookahead_m + (3.0 if (self._active_turn and self._active_turn.turn_id == turn.turn_id) else 0.0)
+      if -4.5 <= dist <= max_look:
         if abs(wrap_deg(turn.in_heading_deg - heading_deg)) <= 40.0 or dist <= 3.0:
           return turn
     return None
 
   def _update_approach_bias(self, obs: RouteReplayObservation, turn: RecordedTurn,
-                            ego_e: float, ego_n: float) -> None:
+                            ego_e: float, ego_n: float, s_rel_gps: float) -> None:
+    cfg = self.cfg
     in_rad = math.radians(turn.in_heading_deg)
     if abs(wrap_deg(obs.heading_deg - turn.in_heading_deg)) > 12.0 or abs(obs.current_curvature) > 0.018:
       return
-    # Lateral displacement (+right) of raw GPS rear axle relative to recorded anchor straight
+
+    # 1. Online lateral drift cancellation (camera lane center -> same-side road edge)
     e_gps = ego_e * math.cos(in_rad) - ego_n * math.sin(in_rad)
-    # Estimate true ego offset (+right) from live vision lane center or same-side road edge
     e_vis: float | None = None
     if obs.lane_y0_m is not None and turn.approach_lane_y0_m is not None:
       e_vis = obs.lane_y0_m - turn.approach_lane_y0_m
@@ -1284,11 +1623,101 @@ class RouteReplayController:
     if e_vis is None:
       e_vis = 0.0
     e_vis = _clamp(e_vis, -1.2, 1.2)
-    raw_bias = _clamp(e_gps - e_vis, -self.cfg.max_lat_bias_m, self.cfg.max_lat_bias_m)
-    a = self.cfg.bias_alpha
+    raw_bias = _clamp(e_gps - e_vis, -cfg.max_lat_bias_m, cfg.max_lat_bias_m)
+    a = cfg.bias_alpha
     self._lat_bias_m = (1.0 - a) * self._lat_bias_m + a * raw_bias
-    self._shift_e = self._lat_bias_m * math.cos(in_rad)
-    self._shift_n = -self._lat_bias_m * math.sin(in_rad)
+
+    # 2. Online longitudinal drift cancellation:
+    # Primary: driving_vision hidden-state keyframe matching within +/-5 m of GPS
+    used_vis = False
+    if obs.vision_fp is not None and len(turn.approach_vis_fps) >= 3 and -23.5 <= s_rel_gps <= 0.5:
+      s_match, _ = match_vision_keyframes(
+        obs.vision_fp, s_rel_gps, turn.approach_vis_s, turn.approach_vis_fps,
+        search_window_m=cfg.vision_search_window_m,
+        min_sim=cfg.vision_min_sim,
+        min_margin=cfg.vision_min_margin,
+      )
+      if s_match is not None:
+        raw_lon = _clamp(s_rel_gps - s_match, -cfg.max_lon_bias_m, cfg.max_lon_bias_m)
+        step = _clamp(cfg.lon_bias_alpha * (raw_lon - self._lon_bias_m), -cfg.lon_bias_max_step_m, cfg.lon_bias_max_step_m)
+        self._lon_bias_m = _clamp(self._lon_bias_m + step, -cfg.max_lon_bias_m, cfg.max_lon_bias_m)
+        used_vis = True
+
+    # Fallback: same-side modelV2 road-edge corner opening profile matching
+    edge_open = obs.right_road_edge_open_delta if turn.side == 1 else obs.left_road_edge_open_delta
+    edge_std = obs.right_road_edge_std if turn.side == 1 else obs.left_road_edge_std
+    if edge_open is not None and math.isfinite(edge_open) and edge_std <= 1.6 and -18.0 <= s_rel_gps <= 1.5:
+      if not self._app_edge_s_hist or (s_rel_gps - self._app_edge_s_hist[-1]) >= 0.4:
+        self._app_edge_s_hist.append(float(s_rel_gps))
+        self._app_edge_delta_hist.append(float(edge_open))
+        if len(self._app_edge_s_hist) > 48:
+          self._app_edge_s_hist.pop(0)
+          self._app_edge_delta_hist.pop(0)
+    if (not used_vis) and len(self._app_edge_s_hist) >= 4 and len(turn.approach_edge_s) >= 5:
+      edge_shift, _ = match_edge_opening_profile(
+        self._app_edge_s_hist, self._app_edge_delta_hist,
+        turn.approach_edge_s, turn.approach_edge_delta,
+        max_shift_m=cfg.max_lon_bias_m,
+      )
+      if edge_shift is not None:
+        step = _clamp(0.06 * (edge_shift - self._lon_bias_m), -0.25, 0.25)
+        self._lon_bias_m = _clamp(self._lon_bias_m + step, -cfg.max_lon_bias_m, cfg.max_lon_bias_m)
+
+    # Combine perpendicular lateral (+right) and parallel longitudinal (+ahead) drifts into ENU shift
+    self._shift_e = self._lat_bias_m * math.cos(in_rad) + self._lon_bias_m * math.sin(in_rad)
+    self._shift_n = -self._lat_bias_m * math.sin(in_rad) + self._lon_bias_m * math.cos(in_rad)
+
+  def _maybe_refine_and_save_route(self, turn: RecordedTurn, samples: list[dict[str, Any]]) -> None:
+    if self.route is None:
+      return
+    refined_turn = refine_turn_from_pass(turn, samples)
+    if refined_turn is None:
+      return
+
+    turns_list = list(self.route.turns)
+    if not (0 <= turn.turn_id < len(turns_list)):
+      return
+    turns_list[turn.turn_id] = refined_turn
+    max_passes = max(self.route.cal_passes + 1, max(t.cal_passes for t in turns_list))
+    updated_route = replace(self.route, turns=tuple(turns_list), cal_passes=min(max_passes, 999))
+
+    # Multi-turn SE(2) perpendicular-leg pose graph update when >= 2 turns have clean odometry in this drive
+    if len(self._pass_anchor_records) >= 2:
+      rec_items = sorted(self._pass_anchor_records.items())
+      leg_lat: dict[int, tuple[float, float]] = {}
+      odom_edges: dict[tuple[int, int], tuple[float, float, float]] = {}
+      for idx_k, (tid_a, (oe_a, on_a, lb_a, ha_a)) in enumerate(rec_items):
+        leg_lat[tid_a] = (0.0, max(0.35, min(1.5, ha_a)))
+        if idx_k + 1 < len(rec_items):
+          tid_b, (oe_b, on_b, _, _) = rec_items[idx_k + 1]
+          ta = updated_route.turns[tid_a]
+          tb = updated_route.turns[tid_b]
+          map_de, map_dn = latlon_to_enu(tb.anchor_lat, tb.anchor_lon, ta.anchor_lat, ta.anchor_lon)
+          if math.hypot(map_de, map_dn) <= 600.0:
+            err_e = (oe_b - oe_a) - map_de
+            err_n = (on_b - on_a) - map_dn
+            if math.hypot(err_e, err_n) <= 4.0:
+              w_edge = 1.0 / float(min(updated_route.cal_passes, 8))
+              odom_edges[(tid_a, tid_b)] = (w_edge * err_e, w_edge * err_n, 0.55)
+      if odom_edges:
+        updated_route = calibrate_route_se2_graph(updated_route, leg_lat_obs=leg_lat, inter_turn_odom_deltas=odom_edges)
+
+    self.route = updated_route
+
+    def _persist() -> None:
+      with self._cal_save_lock:
+        try:
+          save_route_atomic(updated_route, self.routes_dir)
+          st = load_replay_state(self.state_path)
+          st["save_seq"] = int(st.get("save_seq", 0)) + 1
+          save_replay_state(st, self.state_path)
+        except Exception:
+          pass
+
+    if self._async_io:
+      threading.Thread(target=_persist, daemon=True, name="RouteReplayCalSave").start()
+    else:
+      _persist()
 
   def _apply_curb_guard(self, obs: RouteReplayObservation, turn: RecordedTurn, cmd_curv: float) -> float:
     cfg = self.cfg
@@ -1315,6 +1744,9 @@ class RouteReplayController:
         lane_y0_m=obs.lane_y0_m, left_edge_y5=obs.left_road_edge_y5,
         right_edge_y5=obs.right_road_edge_y5, left_edge_std=obs.left_road_edge_std,
         right_edge_std=obs.right_road_edge_std,
+        left_edge_open_delta=obs.left_road_edge_open_delta,
+        right_edge_open_delta=obs.right_road_edge_open_delta,
+        vision_fp=obs.vision_fp,
       )
       return self._cmd(obs, override_active=False, hold_blinker_lat=False, desired_curvature=mc, reason="recording")
 
@@ -1334,6 +1766,22 @@ class RouteReplayController:
           obs, override_active=False, hold_blinker_lat=False, desired_curvature=mc,
           reason="no_route" if self.route is None else "weak_gps",
         )
+
+    # Maintain continuous inter-turn SE(2) odometry for multi-leg pose-graph map calibration
+    if obs.pose_valid:
+      if not self._cont_odom_init:
+        self._cont_odom_e = 0.0
+        self._cont_odom_n = 0.0
+        self._cont_odom_hdg = math.radians(obs.heading_deg)
+        self._cont_odom_init = True
+      elif 0.0 < obs.dt <= 0.1 and math.isfinite(obs.v_ego) and math.isfinite(obs.yaw_rate_rad_s):
+        mid_o = self._cont_odom_hdg + 0.5 * obs.yaw_rate_rad_s * obs.dt
+        self._cont_odom_e += obs.v_ego * obs.dt * math.sin(mid_o)
+        self._cont_odom_n += obs.v_ego * obs.dt * math.cos(mid_o)
+        self._cont_odom_hdg = (self._cont_odom_hdg + obs.yaw_rate_rad_s * obs.dt) % (2.0 * math.pi)
+        if abs(obs.current_curvature) <= 0.015 and obs.v_ego >= 2.0 and obs.gps_fused:
+          g_hdg = math.radians(obs.heading_deg)
+          self._cont_odom_hdg = (self._cont_odom_hdg + 0.05 * wrap_rad(g_hdg - self._cont_odom_hdg)) % (2.0 * math.pi)
 
     # 3. Hold YIELDED until wheel unwinds <= 35 deg and car leaves yielded corner
     if self.phase == RouteReplayPhase.YIELDED:
@@ -1356,7 +1804,7 @@ class RouteReplayController:
     if self.phase == RouteReplayPhase.TRACKING and self._active_turn is not None:
       turn = self._active_turn
       side_enum = RouteReplaySide.RIGHT if turn.side == 1 else RouteReplaySide.LEFT
-      desire_dir = TurnDirection.turnRight if turn.side == 1 else TurnDirection.turnLeft
+      desire_dir = TurnDirection.none if is_shadow else (TurnDirection.turnRight if turn.side == 1 else TurnDirection.turnLeft)
 
       # Safety aborts (fail closed even in non-shadow modes)
       if not is_shadow:
@@ -1383,17 +1831,20 @@ class RouteReplayController:
         self._track_hdg_rad = (self._track_hdg_rad + obs.yaw_rate_rad_s * obs.dt) % (2.0 * math.pi)
 
       # Bounded complementary GNSS correction (ignores noisy jumps mid-turn!)
-      if obs.pose_valid and obs.gps_fused and obs.hacc_m <= cfg.max_gnss_corr_hacc_m:
+      ge_raw = 0.0
+      gn_raw = 0.0
+      if obs.pose_valid:
         ge_raw, gn_raw = latlon_to_enu(obs.rear_lat, obs.rear_lon, turn.anchor_lat, turn.anchor_lon)
-        ge_adj, gn_adj = ge_raw - self._shift_e, gn_raw - self._shift_n
-        err_dist = math.hypot(ge_adj - self._track_e, gn_adj - self._track_n)
-        if err_dist <= cfg.max_gnss_corr_jump_m:
-          k = _clamp(cfg.gnss_corr_gain * obs.dt, 0.0, 0.1)
-          self._track_e += k * (ge_adj - self._track_e)
-          self._track_n += k * (gn_adj - self._track_n)
-          g_hdg = math.radians(obs.heading_deg)
-          if obs.v_ego >= 1.5 and abs(wrap_rad(g_hdg - self._track_hdg_rad)) <= math.radians(15.0):
-            self._track_hdg_rad = (self._track_hdg_rad + k * wrap_rad(g_hdg - self._track_hdg_rad)) % (2.0 * math.pi)
+        if obs.gps_fused and obs.hacc_m <= cfg.max_gnss_corr_hacc_m:
+          ge_adj, gn_adj = ge_raw - self._shift_e, gn_raw - self._shift_n
+          err_dist = math.hypot(ge_adj - self._track_e, gn_adj - self._track_n)
+          if err_dist <= cfg.max_gnss_corr_jump_m:
+            k = _clamp(cfg.gnss_corr_gain * obs.dt, 0.0, 0.1)
+            self._track_e += k * (ge_adj - self._track_e)
+            self._track_n += k * (gn_adj - self._track_n)
+            g_hdg = math.radians(obs.heading_deg)
+            if obs.v_ego >= 1.5 and abs(wrap_rad(g_hdg - self._track_hdg_rad)) <= math.radians(15.0):
+              self._track_hdg_rad = (self._track_hdg_rad + k * wrap_rad(g_hdg - self._track_hdg_rad)) % (2.0 * math.pi)
 
       idx = turn.closest_index(self._track_e, self._track_n, start_idx=self._path_idx, window=90)
       self._path_idx = idx
@@ -1403,6 +1854,16 @@ class RouteReplayController:
       ref_th = turn.pts_theta_rad[idx]
       cte_m = (self._track_e - ref_e) * math.cos(ref_th) - (self._track_n - ref_n) * math.sin(ref_th)
       hdg_err_rad = wrap_rad(ref_th - self._track_hdg_rad)
+
+      if obs.pose_valid and (self._tracking_time_s - self._pass_last_track_t) >= 0.20 and len(self._pass_buf) < 300:
+        self._pass_last_track_t = self._tracking_time_s
+        self._pass_buf.append({
+          "phase": "TRACKING",
+          "heading_deg": obs.heading_deg,
+          "hacc_m": obs.hacc_m,
+          "track_err_e": ge_raw - ref_e,
+          "track_err_n": gn_raw - ref_n,
+        })
 
       if abs(cte_m) > cfg.max_offpath_m:
         return self._yield_turn(obs, "off_path_abort")
@@ -1435,6 +1896,10 @@ class RouteReplayController:
       exit_hdg_err = abs(wrap_deg(turn.out_heading_deg - math.degrees(self._track_hdg_rad)))
       if (s_ego >= turn.s_exit_local - 1.5 and exit_hdg_err <= cfg.done_heading_deg) or (
           s_ego >= turn.s_exit_local + cfg.done_s_overshoot_m):
+        if self._entry_odom_snapshot is not None:
+          self._pass_anchor_records[turn.turn_id] = self._entry_odom_snapshot
+        if self.auto_calibrate and abs(cte_m) <= 2.2 and obs.hacc_m <= 2.5:
+          self._maybe_refine_and_save_route(turn, list(self._pass_buf))
         self._completed_turn_ids.add(turn.turn_id)
         self._completed_at_s[turn.turn_id] = turn.s_route_exit
         self._yielded_turn_id = -1
@@ -1446,9 +1911,16 @@ class RouteReplayController:
           cte_m=cte_m, hud_pts=(),
         )
 
-      # Feedforward + Pure-Pursuit + Stanley controller
+      # Feedforward + Pure-Pursuit + Stanley controller (with entry anti-corner-cutting blend)
+      s_into = max(0.0, s_ego - turn.s_entry_local)
       ld = _clamp(cfg.pp_min_lookahead_m + cfg.pp_lookahead_gain_s * obs.v_ego,
                   cfg.pp_min_lookahead_m, cfg.pp_max_lookahead_m)
+      ff_w = cfg.ff_weight
+      if s_into < cfg.entry_pp_blend_m:
+        t_entry = _clamp(s_into / max(cfg.entry_pp_blend_m, 0.1), 0.0, 1.0)
+        ld = min(ld, 2.5 + 0.5 * s_into)
+        ff_w = cfg.entry_ff_weight * (1.0 - t_entry) + cfg.ff_weight * t_entry
+
       la_e, la_n, _, _, _ = turn.point_at_s(s_ego + ld)
       sh, ch = math.sin(self._track_hdg_rad), math.cos(self._track_hdg_rad)
       dx_fwd = (la_e - self._track_e) * sh + (la_n - self._track_n) * ch
@@ -1460,8 +1932,8 @@ class RouteReplayController:
       kappa_ff = kappa_ff_raw / max(cfg.steer_gain_ff_comp, 0.5)
 
       kappa_raw = (
-        cfg.ff_weight * kappa_ff
-        + (1.0 - cfg.ff_weight) * kappa_pp
+        ff_w * kappa_ff
+        + (1.0 - ff_w) * kappa_pp
         + cfg.stanley_k_theta * math.sin(hdg_err_rad)
         - cfg.stanley_k_cte * cte_m
       )
@@ -1532,29 +2004,49 @@ class RouteReplayController:
         reason="following_route", cte_m=r_cte,
       )
 
-    # 7. APPROACHING a recorded turn: calibrate lateral bias, emit Desire, check entry trigger
+    # 7. APPROACHING a recorded turn: calibrate 2D camera+GPS bias, NEVER inject Desire early
     if self._active_turn is None or self._active_turn.turn_id != upcoming.turn_id:
       self._active_turn = upcoming
       self._reset_turn_tracking()
     turn = upcoming
     self.phase = RouteReplayPhase.APPROACH
     side_enum = RouteReplaySide.RIGHT if turn.side == 1 else RouteReplaySide.LEFT
-    dist_to_entry = turn.s_route_entry - s_route
+    s_rel_gps = s_route - turn.s_route_entry
 
     ego_e, ego_n = latlon_to_enu(obs.rear_lat, obs.rear_lon, turn.anchor_lat, turn.anchor_lon)
-    if 2.0 <= dist_to_entry <= 32.0:
-      self._update_approach_bias(obs, turn, ego_e, ego_n)
+    if -32.0 <= s_rel_gps <= 0.5:
+      self._update_approach_bias(obs, turn, ego_e, ego_n, s_rel_gps)
+
+    dist_to_entry = (turn.s_route_entry - s_route) + self._lon_bias_m
 
     shifted_e = ego_e - self._shift_e
     shifted_n = ego_n - self._shift_n
     idx_loc = turn.closest_index(shifted_e, shifted_n, start_idx=self._path_idx, window=90)
     self._path_idx = idx_loc
 
-    # Desire active inside desire_lookahead_m if speed <= approach cap & blindspot clear
+    # Buffer decimated approach samples for multi-pass route refinement
+    if obs.pose_valid and (s_rel_gps - self._pass_last_sample_s) >= 0.45 and len(self._pass_buf) < 160:
+      self._pass_last_sample_s = s_rel_gps
+      side_edge_y5 = obs.right_road_edge_y5 if turn.side == 1 else obs.left_road_edge_y5
+      side_edge_std = obs.right_road_edge_std if turn.side == 1 else obs.left_road_edge_std
+      self._pass_buf.append({
+        "phase": "APPROACH",
+        "ego_e": ego_e,
+        "ego_n": ego_n,
+        "shift_e": self._shift_e,
+        "shift_n": self._shift_n,
+        "s_rel_cal": s_rel_gps - self._lon_bias_m,
+        "heading_deg": obs.heading_deg,
+        "hacc_m": obs.hacc_m,
+        "lane_y0_m": obs.lane_y0_m,
+        "edge_side_y5_m": side_edge_y5,
+        "edge_std": side_edge_std,
+        "vis_fp": obs.vision_fp,
+      })
+
+    # Phase 1 safety fix: NEVER emit Desire during straight APPROACH while modelV2 owns steering
     bsm = obs.right_blindspot if turn.side == 1 else obs.left_blindspot
     desire_dir = TurnDirection.none
-    if dist_to_entry <= cfg.desire_lookahead_m and obs.v_ego <= cfg.v_approach_max_ms and not bsm:
-      desire_dir = TurnDirection.turnRight if turn.side == 1 else TurnDirection.turnLeft
 
     self._hud_pts_s += obs.dt
     if not self._last_hud_pts or self._hud_pts_s >= cfg.hud_update_period_s:
@@ -1584,6 +2076,10 @@ class RouteReplayController:
       self._tracking_time_s = 0.0
       self._total_yaw_deg = 0.0
       self._last_cmd_curv = obs.current_curvature
+      self._pass_last_track_t = -math.inf
+      if obs.pose_valid:
+        self._entry_odom_snapshot = (self._cont_odom_e, self._cont_odom_n, self._lat_bias_m, obs.hacc_m)
+      enter_desire = TurnDirection.none if is_shadow else (TurnDirection.turnRight if turn.side == 1 else TurnDirection.turnLeft)
       side_tag = "r" if turn.side == 1 else "l"
       return self._cmd(
         obs,
@@ -1592,7 +2088,7 @@ class RouteReplayController:
         desired_curvature=mc if is_shadow else obs.current_curvature,
         reason=f"enter_{obs.mode}_{side_tag}",
         side=side_enum,
-        desire_dir=desire_dir,
+        desire_dir=enter_desire,
         turn_id=turn.turn_id,
         dist_to_entry_m=0.0,
         cte_m=0.0,

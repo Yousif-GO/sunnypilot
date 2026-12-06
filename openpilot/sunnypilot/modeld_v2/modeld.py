@@ -58,6 +58,7 @@ from openpilot.sunnypilot.modeld_v2.model_adapters import get_model_adapter
 from openpilot.sunnypilot.models.helpers import get_active_bundle
 from openpilot.sunnypilot.selfdrive.controls.lib.lane_turn_desire import is_stage2_desire_enabled
 from openpilot.sunnypilot.selfdrive.controls.lib.relc import RoadEdgeLaneChangeController
+from openpilot.sunnypilot.selfdrive.controls.lib.route_replay_vision import VisionFingerprintPublisher
 
 PROCESS_NAME = "openpilot.selfdrive.modeld.modeld_tinygrad"
 BIG_MODEL_TIMEOUT = 60
@@ -147,6 +148,7 @@ class ModelState(ModelStateBase):
     self.MIN_LAT_CONTROL_SPEED = 0.3
     self.PLANPLUS_CONTROL: float = 1.0
     self.chestnut = chestnut
+    self.last_vision_hidden_state: np.ndarray | None = None
 
     pkl_path = _find_driving_pkl(model_bundle, chestnut=chestnut)
     assert pkl_path is not None, f"No driving pkl found for {'chestnut' if chestnut else 'small model'} — all models must be compiled with compile_modeld.py"
@@ -192,6 +194,7 @@ class ModelState(ModelStateBase):
     self.adapter.reset_warmup_buffers()
     self.prev_desire[:] = 0
     self._desire_hold_frames = 0
+    self.last_vision_hidden_state = None
 
   @property
   def mlsim(self) -> bool:
@@ -246,17 +249,21 @@ class ModelState(ModelStateBase):
         raise RuntimeError("model output not finite")
       sliced = {k: model_output[np.newaxis, v] for k, v in self.vision_output_slices.items()}
       outputs = self.parser.parse_outputs(sliced)
-      if 'prev_feat' in self.numpy_inputs and 'hidden_state' in self.vision_output_slices:
-        (self.numpy_inputs['prev_feat'].flat if self.adapter.is_native else self.numpy_inputs['prev_feat'])[:] = \
-          model_output[self.vision_output_slices['hidden_state']]
+      if 'hidden_state' in self.vision_output_slices:
+        hidden_vec = model_output[self.vision_output_slices['hidden_state']]
+        self.last_vision_hidden_state = hidden_vec
+        if 'prev_feat' in self.numpy_inputs:
+          (self.numpy_inputs['prev_feat'].flat if self.adapter.is_native else self.numpy_inputs['prev_feat'])[:] = hidden_vec
     else:
       vision_output = raw_outputs[0].numpy().flatten()
       vision_sliced = {k: vision_output[np.newaxis, v] for k, v in self.vision_output_slices.items()}
       outputs = self.parser.parse_vision_outputs(vision_sliced)
 
-      if 'prev_feat' in self.numpy_inputs and 'hidden_state' in self.vision_output_slices:
-        (self.numpy_inputs['prev_feat'].flat if self.adapter.is_native else self.numpy_inputs['prev_feat'])[:] = \
-          vision_output[self.vision_output_slices['hidden_state']]
+      if 'hidden_state' in self.vision_output_slices:
+        hidden_vec = vision_output[self.vision_output_slices['hidden_state']]
+        self.last_vision_hidden_state = hidden_vec
+        if 'prev_feat' in self.numpy_inputs:
+          (self.numpy_inputs['prev_feat'].flat if self.adapter.is_native else self.numpy_inputs['prev_feat'])[:] = hidden_vec
 
       for i, policy_slices in enumerate(self._policy_slices_list):
         policy_output = raw_outputs[i + 1].numpy().flatten()
@@ -426,6 +433,7 @@ def main(demo=False):
   RELC = RoadEdgeLaneChangeController()
   blendful = Blendful()
   blendful_enabled = False
+  vision_fp_pub = VisionFingerprintPublisher()
 
   while True:
     # Keep receiving frames until we are at least 1 frame ahead of previous extra frame
@@ -537,6 +545,11 @@ def main(demo=False):
     model_execution_time = mt2 - mt1
 
     if model_output is not None:
+      if run_count % 2 == 0:
+        try:
+          vision_fp_pub.maybe_publish(getattr(model, 'last_vision_hidden_state', None))
+        except Exception:
+          pass
       modelv2_send = messaging.new_message('modelV2')
       drivingdata_send = messaging.new_message('drivingModelData')
       posenet_send = messaging.new_message('cameraOdometry')

@@ -89,6 +89,7 @@ class RouteReplayRenderer:
     dist_m = float(data.get("dist_m", 0.0))
     cte_m = float(data.get("cte_m", 0.0))
     bias_m = float(data.get("bias_m", 0.0))
+    lon_bias_m = float(data.get("lon_bias_m", 0.0))
 
     if phase == "RECORDING":
       km = float(data.get("rec_dist_m", 0.0)) / 1000.0
@@ -96,7 +97,7 @@ class RouteReplayRenderer:
       return f"REC  {km:.2f}km  {turns}T", COL_REC, True
     if phase == "APPROACH":
       if mode == "shadow":
-        return f"SHADOW {s_ch}  {dist_m:.0f}m  b{bias_m:+.1f}m", COL_SHADOW, False
+        return f"SHADOW {s_ch}  {dist_m:.0f}m  b{bias_m:+.1f} s{lon_bias_m:+.1f}", COL_SHADOW, False
       prefix = "BLINK" if mode == "blinker" else "REPLAY"
       return f"{prefix} {s_ch}  {dist_m:.0f}m", COL_APPROACH, False
     if phase == "TRACKING":

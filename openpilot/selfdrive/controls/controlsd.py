@@ -129,17 +129,6 @@ class Controls(ControlsExt):
     self.update_map_turn(self.sm, DT_CTRL, False, self.curvature, self.calibrated_pose, manual_turns_only=True)
     blinker_active = bool(CS.leftBlinker or CS.rightBlinker)
     model_valid = bool(self.sm.alive['modelV2'] and self.sm.valid['modelV2'])
-    stage2_turn_allowed = should_allow_stage2_turn_steer(
-      self.stage2_steer_enabled,
-      self.lane_turn_desire_enabled,
-      self.lane_turn_speed_limit_ms,
-      bool(CS.leftBlinker),
-      bool(CS.rightBlinker),
-      bool(CS.leftBlindspot),
-      bool(CS.rightBlindspot),
-      float(CS.vEgo),
-      model_valid,
-    )
     replay_in_turn = self.route_replay.is_active_mode() and self.route_replay.phase in (
       RouteReplayPhase.APPROACH, RouteReplayPhase.TRACKING,
     )
@@ -157,6 +146,18 @@ class Controls(ControlsExt):
     replay_cmd = self.update_route_replay(
       self.sm, DT_CTRL, bool(lat_mads_ready), self.curvature, self.calibrated_pose, stage2_steering_pressed,
     )
+    stage2_steer_effective = bool(self.stage2_steer_enabled and not replay_cmd.suppress_stage2)
+    stage2_turn_allowed = should_allow_stage2_turn_steer(
+      stage2_steer_effective,
+      self.lane_turn_desire_enabled,
+      self.lane_turn_speed_limit_ms,
+      bool(CS.leftBlinker),
+      bool(CS.rightBlinker),
+      bool(CS.leftBlindspot),
+      bool(CS.rightBlindspot),
+      float(CS.vEgo),
+      model_valid,
+    )
     ignore_blinker = bool(stage2_turn_allowed or replay_cmd.hold_blinker_lat)
     _lat_active = self.get_lat_active(self.sm, ignore_blinker=ignore_blinker)
     blinker_pause, self._blinker_manual_turn_hold, self._stage2_turn_active = update_stage2_blinker_pause(
@@ -167,7 +168,7 @@ class Controls(ControlsExt):
       stage2_turn_allowed=stage2_turn_allowed,
       prev_manual_hold=self._blinker_manual_turn_hold,
       prev_stage2_turn_active=self._stage2_turn_active,
-      stage2_steer_enabled=self.stage2_steer_enabled,
+      stage2_steer_enabled=stage2_steer_effective,
     )
     if replay_cmd.override_active or (replay_cmd.hold_blinker_lat and not self._blinker_manual_turn_hold):
       blinker_pause = False

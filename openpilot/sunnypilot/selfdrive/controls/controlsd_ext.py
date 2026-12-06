@@ -49,6 +49,7 @@ from openpilot.sunnypilot.selfdrive.controls.lib.route_replay import (
   write_replay_desire_snapshot,
   write_replay_hud_snapshot,
 )
+from openpilot.sunnypilot.selfdrive.controls.lib.route_replay_vision import read_replay_vision_fp
 from openpilot.sunnypilot.selfdrive.controls.lib.turn_confirm_controller import (
   TESLA_UI_WARNING_ADDR,
   TESLA_UI_WARNING_CHECKSUM_BASE,
@@ -115,6 +116,7 @@ class ControlsExt(ModelStateBase):
     self._route_replay_hud_was_active = False
     self._route_replay_desire_last_t = -math.inf
     self._route_replay_last_desire = custom.ModelDataV2SP.TurnDirection.none
+    self._route_replay_last_suppress = False
 
     cloudlog.info("controlsd_ext is waiting for CarParamsSP")
     self.CP_SP = messaging.log_from_bytes(params.get("CarParamsSP", block=True), custom.CarParamsSP)
@@ -456,6 +458,34 @@ class ControlsExt(ModelStateBase):
       self._prev_map_turn_phase = cmd.phase
     return cmd
 
+  @staticmethod
+  def _road_edge_opening_deltas(model_v2) -> tuple[float | None, float | None]:
+    """Extract left/right road-edge flare (`|y(x>=18m)| - |y(x>=3m)|`) for longitudinal corner localization."""
+    re = getattr(model_v2, "roadEdges", None)
+    stds = getattr(model_v2, "roadEdgeStds", None)
+    if not re or len(re) < 2 or not stds or len(stds) < 2:
+      return None, None
+
+    def _delta(edge, sign: float) -> float | None:
+      xs = edge.x
+      ys = edge.y
+      y_near = None
+      y_far = None
+      for i in range(len(xs)):
+        xv = float(xs[i])
+        if y_near is None and xv >= 3.0:
+          y_near = float(ys[i])
+        if y_far is None and xv >= 18.0:
+          y_far = float(ys[i])
+          break
+      if y_near is None or y_far is None or not (math.isfinite(y_near) and math.isfinite(y_far)):
+        return None
+      return sign * (y_far - y_near)
+
+    l_open = _delta(re[0], -1.0) if float(stds[0]) <= 1.8 else None
+    r_open = _delta(re[1], 1.0) if float(stds[1]) <= 1.8 else None
+    return l_open, r_open
+
   def _publish_route_replay_hud(self, cmd: RouteReplayCommand, now: float) -> None:
     active = cmd.phase != RouteReplayPhase.OFF
     if not active and not self._route_replay_hud_was_active:
@@ -473,6 +503,8 @@ class ControlsExt(ModelStateBase):
       "dist_m": round(cmd.dist_to_entry_m, 1),
       "cte_m": round(cmd.cte_m, 2),
       "bias_m": round(cmd.lat_bias_m, 2),
+      "lon_bias_m": round(cmd.lon_bias_m, 2),
+      "cal_passes": int(cmd.cal_passes),
       "turn_id": int(cmd.turn_id),
       "rec_dist_m": round(cmd.rec_distance_m, 0),
       "rec_turns": int(cmd.rec_turns),
@@ -494,6 +526,8 @@ class ControlsExt(ModelStateBase):
     yaw_rate_rad_s = self._yaw_rate_rad_s(CS, current_curvature, calibrated_pose)
     rear_lat, rear_lon, heading_deg, pose_valid = self._update_fused_rear_pose(dt, float(CS.vEgo), yaw_rate_rad_s)
     le_y5, re_y5, le_std, re_std = self._road_edge_y_at_5m(model_v2)
+    le_open, re_open = self._road_edge_opening_deltas(model_v2) if model_valid else (None, None)
+    vis_fp = read_replay_vision_fp(now=now) if (self.route_replay.is_recording_or_active() or st.get("recording") or st.get("mode", "off") != "off") else None
 
     obs = RouteReplayObservation(
       dt=dt,
@@ -521,15 +555,23 @@ class ControlsExt(ModelStateBase):
       right_road_edge_y5=re_y5,
       left_road_edge_std=le_std,
       right_road_edge_std=re_std,
+      left_road_edge_open_delta=le_open,
+      right_road_edge_open_delta=re_open,
+      vision_fp=vis_fp,
     )
     cmd = self.route_replay.step(obs)
     self._publish_route_replay_hud(cmd, now)
 
     des_active = cmd.desire_dir != custom.ModelDataV2SP.TurnDirection.none
-    if des_active != (self._route_replay_last_desire != custom.ModelDataV2SP.TurnDirection.none) or (
-        des_active and (cmd.desire_dir != self._route_replay_last_desire or (now - self._route_replay_desire_last_t) >= 0.20)):
-      write_replay_desire_snapshot(cmd.desire_dir, des_active, now=now)
+    state_changed = (
+      des_active != (self._route_replay_last_desire != custom.ModelDataV2SP.TurnDirection.none)
+      or cmd.desire_dir != self._route_replay_last_desire
+      or cmd.suppress_stage2 != self._route_replay_last_suppress
+    )
+    if state_changed or ((des_active or cmd.suppress_stage2) and (now - self._route_replay_desire_last_t) >= 0.20):
+      write_replay_desire_snapshot(cmd.desire_dir, des_active, now=now, suppress_stage2=cmd.suppress_stage2)
       self._route_replay_last_desire = cmd.desire_dir
+      self._route_replay_last_suppress = cmd.suppress_stage2
       self._route_replay_desire_last_t = now
 
     if cmd.phase != self._prev_route_replay_phase:
@@ -537,7 +579,7 @@ class ControlsExt(ModelStateBase):
         f"route_replay: {self._prev_route_replay_phase.name} -> {cmd.phase.name} "
         f"[mode={cmd.mode} side={cmd.side.name}] ({cmd.reason}) turn={cmd.turn_id} "
         f"dist={cmd.dist_to_entry_m:.1f}m cte={cmd.cte_m:+.2f}m bias={cmd.lat_bias_m:+.2f}m "
-        f"yaw={cmd.total_yaw_deg:.1f}deg v={CS.vEgo * 3.6:.1f}kph"
+        f"lon_bias={cmd.lon_bias_m:+.2f}m yaw={cmd.total_yaw_deg:.1f}deg v={CS.vEgo * 3.6:.1f}kph"
       )
       self._prev_route_replay_phase = cmd.phase
     return cmd
