@@ -3,6 +3,7 @@ from pathlib import Path
 import json
 import math
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
@@ -10,6 +11,7 @@ import numpy as np
 
 from openpilot.cereal import custom
 from openpilot.selfdrive.controls.lib.desire_helper import DesireHelper
+from openpilot.sunnypilot.selfdrive.controls.controlsd_ext import ControlsExt
 from openpilot.sunnypilot.selfdrive.controls.lib.lane_turn_desire import LaneTurnController
 from openpilot.sunnypilot.selfdrive.controls.lib.map_road_graph import (
   bearing_deg_enu,
@@ -391,12 +393,13 @@ class TestRouteReplaySystem(unittest.TestCase):
     res_auto = self._run_closed_loop_commute(mode="auto")
     assert res_auto["tracked"] == {0, 1}
     assert res_auto["done"] == {0, 1}
-    assert res_auto["desires"] == {0, 1}
+    assert res_auto["desires"] == set()
     assert res_auto["max_world_cte_m"] < 0.40, res_auto
 
     res_blink = self._run_closed_loop_commute(mode="blinker")
     assert res_blink["tracked"] == {0, 1}
     assert res_blink["done"] == {0, 1}
+    assert res_blink["desires"] == set()
     assert res_blink["max_world_cte_m"] < 0.40, res_blink
 
   def test_gate2_gnss_bias_cancellation_lane_and_unmarked_edge(self):
@@ -791,6 +794,182 @@ class TestRouteReplaySystem(unittest.TestCase):
     w_lat, w_lon = enu_to_latlon(0.0, 1.5, self.REF_LAT, self.REF_LON)
     m_wrap = loop_route.match_pose(w_lat, w_lon, 0.0, prev_idx=77, allow_global_fallback=False)
     assert m_wrap is not None and m_wrap[0] < 10 and abs(m_wrap[1] - 1.5) < 0.25, m_wrap
+
+  def test_imu_lock_and_exit_camera_handoff_gate(self):
+    # 1. Pure IMU + wheel-distance lock: continuous +1.2 m mid-turn GNSS shift is completely ignored (gnss_corr_gain == 0.0)
+    raw = _simulate_commute_samples(self.REF_LAT, self.REF_LON, include_vision=True)
+    route = build_recorded_route(raw, name="home -> work")
+    assert route is not None and len(route.turns) == 2
+    t0 = route.turns[0]
+    assert RouteReplayConfig().gnss_corr_gain == 0.0
+
+    # Helper to run Turn 0 standalone from entry with configurable IMU/GPS/modelV2 conditions
+    def _run_turn0(
+      *,
+      gnss_midturn_shift_e: float = 0.0,
+      yaw_rate_scale: float = 1.0,
+      use_20hz_ekf_yaw: bool = False,
+      inject_ekf_glitch_at_step: int = -1,
+      mc_fn=None,
+      blend_spike_once: bool = False,
+    ) -> dict:
+      dt = 0.02
+      e_pos, n_pos = 0.0, -0.2
+      hdg = math.radians(t0.in_heading_deg)
+      k_act = 0.0
+      ctrl = RouteReplayController(routes_dir=Path(tmp_dir) / "routes", state_path=Path(tmp_dir) / "state.json", async_io=False)
+      ctrl.mode = "auto"
+      ctrl.auto_calibrate = False
+      ctrl.set_route(route)
+      ctrl._route_idx = max(0, int(round(t0.s_route_entry)) - 2)
+
+      max_world_cte = 0.0
+      max_track_hdg_err_deg = 0.0
+      exit_reasons: list[str] = []
+      saw_blend_cancel = False
+      blend_spiked = False
+      entered = False
+      done = False
+      done_s_ego = 0.0
+      done_ex_err = 999.0
+      done_str_deg = 999.0
+      final_22_k: list[float] = []
+      ekf_zoh = hdg
+
+      for step in range(900):
+        v = 4.2
+        ti = t0.closest_index(e_pos, n_pos, start_idx=0, window=len(t0.pts_e))
+        rth = t0.pts_theta_rad[ti]
+        w_cte = abs((e_pos - t0.pts_e[ti]) * math.cos(rth) - (n_pos - t0.pts_n[ti]) * math.sin(rth))
+        s_local = t0.pts_s[ti]
+        if ti == len(t0.pts_s) - 1:
+          ext = (e_pos - t0.pts_e[-1]) * math.sin(rth) + (n_pos - t0.pts_n[-1]) * math.cos(rth)
+          if ext > 0.0:
+            s_local = t0.pts_s[-1] + ext
+
+        brg = math.degrees(hdg) % 360.0
+        ex_err_true = abs(wrap_deg(t0.out_heading_deg - brg))
+        shift_e = gnss_midturn_shift_e if (ctrl.phase == RouteReplayPhase.TRACKING) else 0.0
+        rlat, rlon = enu_to_latlon(e_pos + shift_e, n_pos, t0.anchor_lat, t0.anchor_lon)
+
+        if use_20hz_ekf_yaw:
+          if step % 3 == 0:
+            ekf_zoh = hdg
+          imu_yaw = ekf_zoh + (math.radians(30.0) if step == inject_ekf_glitch_at_step else 0.0)
+        else:
+          imu_yaw = None
+
+        if blend_spike_once and ctrl.phase == RouteReplayPhase.TRACKING and ctrl._exit_blend_active and not blend_spiked and ctrl._exit_blend_elapsed_s >= 0.18:
+          mc = 0.08
+          blend_spiked = True
+        elif mc_fn is not None:
+          mc = float(mc_fn(s_local, ex_err_true, w_cte, brg))
+        else:
+          mc = 0.002 if ex_err_true < 12.0 else 0.04
+
+        was_blend = bool(ctrl.phase == RouteReplayPhase.TRACKING and ctrl._exit_blend_active)
+        cmd = ctrl.step(RouteReplayObservation(
+          dt=dt, mode="auto", lat_ready=True, v_ego=v,
+          yaw_rate_rad_s=yaw_rate_scale * v * k_act, current_curvature=k_act,
+          steering_angle_deg=-k_act * 2200.0,
+          left_blinker=False, right_blinker=True,
+          left_blindspot=False, right_blindspot=False,
+          driver_override=False, model_curvature=mc, model_valid=True,
+          rear_lat=rlat, rear_lon=rlon, heading_deg=brg,
+          hacc_m=0.35, gps_fused=True, pose_valid=True,
+          imu_yaw_rad=imu_yaw,
+        ))
+        assert cmd.desire_dir == TurnDirection.none
+        if was_blend and cmd.phase == RouteReplayPhase.TRACKING and not ctrl._exit_blend_active:
+          saw_blend_cancel = True
+
+        if cmd.phase == RouteReplayPhase.TRACKING:
+          entered = True
+          max_world_cte = max(max_world_cte, w_cte)
+          max_track_hdg_err_deg = max(max_track_hdg_err_deg, abs(wrap_deg(brg - math.degrees(ctrl._track_hdg_rad))))
+          if 2.0 <= ex_err_true <= 22.0 and s_local <= t0.s_exit_local + 1.0:
+            final_22_k.append(cmd.desired_curvature)
+          exit_reasons.append(cmd.reason)
+          k_act += (dt / 0.30) * (1.14 * cmd.desired_curvature - k_act)
+        elif cmd.phase == RouteReplayPhase.DONE:
+          done = True
+          done_s_ego = s_local
+          done_ex_err = ex_err_true
+          done_str_deg = abs(-k_act * 2200.0)
+          break
+
+        mid = hdg + 0.5 * v * k_act * dt
+        e_pos += v * math.sin(mid) * dt
+        n_pos += v * math.cos(mid) * dt
+        hdg = (hdg + v * k_act * dt) % (2.0 * math.pi)
+
+      return {
+        "entered": entered,
+        "done": done,
+        "max_world_cte": max_world_cte,
+        "max_track_hdg_err_deg": max_track_hdg_err_deg,
+        "exit_reasons": exit_reasons,
+        "saw_blend_cancel": saw_blend_cancel,
+        "done_s_ego": done_s_ego,
+        "done_ex_err": done_ex_err,
+        "done_str_deg": done_str_deg,
+        "final_22_k": final_22_k,
+      }
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+      res_gps_shift = _run_turn0(gnss_midturn_shift_e=1.2)
+      assert res_gps_shift["entered"] and res_gps_shift["done"], res_gps_shift
+      assert res_gps_shift["max_world_cte"] < 0.35, res_gps_shift
+
+      # 2. 20 Hz EKF imu_yaw_rad anchor corrects 5% gyro under-read AND rejects 30 deg glitch spike
+      res_ekf = _run_turn0(yaw_rate_scale=0.95, use_20hz_ekf_yaw=True, inject_ekf_glitch_at_step=120)
+      assert res_ekf["done"], res_ekf
+      assert res_ekf["max_track_hdg_err_deg"] < 1.5, res_ekf
+      assert res_ekf["max_world_cte"] < 0.35, res_ekf
+
+      # 3. No premature 22 deg re-crank & Camera Exit-Readiness Gate (mc = +0.08..+0.18 until s_exit + 7.5 m, then +0.002)
+      def _phantom_right_exit(s_loc: float, ex_err: float, _cte: float, _brg: float) -> float:
+        if ex_err <= 25.0 and s_loc < t0.s_exit_local + 7.5:
+          return 0.14
+        return 0.002
+
+      res_gate = _run_turn0(mc_fn=_phantom_right_exit)
+      assert res_gate["done"], res_gate
+      assert res_gate["max_world_cte"] < 0.35, res_gate
+      # No re-crank jump inside the final 22 deg (monotonically bounded unwind toward straight)
+      if len(res_gate["final_22_k"]) >= 3:
+        assert max(res_gate["final_22_k"][1:]) <= res_gate["final_22_k"][0] + 0.004, res_gate["final_22_k"]
+      assert "replay_exit_blend" in res_gate["exit_reasons"], res_gate["exit_reasons"][-15:]
+      assert res_gate["done_s_ego"] >= t0.s_exit_local + 7.5, (res_gate["done_s_ego"], t0.s_exit_local)
+      assert res_gate["done_ex_err"] <= 6.0, res_gate
+      assert res_gate["done_str_deg"] <= 20.0, res_gate
+
+      # Mid-blend spike cancellation: spike to +0.08 halfway through blend -> cancels cleanly, re-settles & completes
+      res_cancel = _run_turn0(mc_fn=_phantom_right_exit, blend_spike_once=True)
+      assert res_cancel["done"] and res_cancel["saw_blend_cancel"], res_cancel
+
+      # 4. Tangent extrapolation beyond pts_s[-1] & max-distance cap (14 m) when modelV2 stays permanently blind
+      pe, pn, pth, pkap, _ = t0.point_at_s(t0.pts_s[-1] + 5.0)
+      assert abs(pkap) < 1e-9
+      assert abs(pe - (t0.pts_e[-1] + 5.0 * math.sin(t0.pts_theta_rad[-1]))) < 1e-6
+      assert abs(pn - (t0.pts_n[-1] + 5.0 * math.cos(t0.pts_theta_rad[-1]))) < 1e-6
+
+      res_cap = _run_turn0(mc_fn=lambda *_args: 0.12)
+      assert res_cap["done"], res_cap
+      assert res_cap["max_world_cte"] < 0.35, res_cap
+      assert res_cap["done_str_deg"] <= 20.0, res_cap
+      assert res_cap["done_ex_err"] <= 6.0, res_cap
+      assert (t0.s_exit_local + 13.8) <= res_cap["done_s_ego"] <= (t0.s_exit_local + 15.5), (res_cap["done_s_ego"], t0.s_exit_local)
+
+    # 5. ControlsExt._imu_yaw_rad helper validation
+    sm_ok = {"deviceMotion": SimpleNamespace(orientationNED=SimpleNamespace(valid=True))}
+    sm_bad = {"deviceMotion": SimpleNamespace(orientationNED=SimpleNamespace(valid=False))}
+    pose_ok = SimpleNamespace(orientation=SimpleNamespace(yaw=1.234))
+    pose_nan = SimpleNamespace(orientation=SimpleNamespace(yaw=float("nan")))
+    assert ControlsExt._imu_yaw_rad(sm_ok, pose_ok) == 1.234
+    assert ControlsExt._imu_yaw_rad(sm_bad, pose_ok) is None
+    assert ControlsExt._imu_yaw_rad(sm_ok, pose_nan) is None
+    assert ControlsExt._imu_yaw_rad(sm_ok, None) is None
 
 
 if __name__ == "__main__":

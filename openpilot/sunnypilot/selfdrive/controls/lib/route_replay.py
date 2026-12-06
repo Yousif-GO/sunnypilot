@@ -448,7 +448,15 @@ class RecordedTurn:
     if s <= self.pts_s[0]:
       return self.pts_e[0], self.pts_n[0], self.pts_theta_rad[0], self.pts_kappa[0], self.pts_v_ms[0]
     if s >= self.pts_s[-1]:
-      return self.pts_e[-1], self.pts_n[-1], self.pts_theta_rad[-1], self.pts_kappa[-1], self.pts_v_ms[-1]
+      ext = s - self.pts_s[-1]
+      th = self.pts_theta_rad[-1]
+      return (
+        self.pts_e[-1] + ext * math.sin(th),
+        self.pts_n[-1] + ext * math.cos(th),
+        th,
+        0.0,
+        self.pts_v_ms[-1],
+      )
     lo, hi = 0, n - 1
     while lo + 1 < hi:
       mid = (lo + hi) // 2
@@ -1113,10 +1121,10 @@ class RouteReplayConfig:
   vision_min_bank_contrast: float = 0.16
   vision_seq_min_margin: float = 0.04
 
-  # Bounded complementary GNSS fusion during anchor-locked SE(2) TRACKING
+  # Pure IMU + wheel-distance lock during TRACKING (zero mid-turn GNSS pull by default)
   max_gnss_corr_hacc_m: float = 1.2
   max_gnss_corr_jump_m: float = 1.5
-  gnss_corr_gain: float = 0.35
+  gnss_corr_gain: float = 0.0
 
   # Pure-Pursuit + Feedforward + Stanley tracking gains (with smooth entry blend)
   pp_min_lookahead_m: float = 4.2
@@ -1138,17 +1146,20 @@ class RouteReplayConfig:
   entry_slew_rate: float = 0.16
   unwind_slew_rate: float = 0.24
   max_offpath_m: float = 3.5
-  max_tracking_time_s: float = 30.0
+  max_tracking_time_s: float = 45.0
   release_angle_deg: float = 35.0
   curb_guard_max_std_m: float = 1.2
   curb_guard_min_margin_m: float = 1.05
   curb_guard_gain: float = 0.08
 
-  # Exit vision blend & completion thresholds
-  exit_blend_start_deg: float = 22.0
-  exit_blend_end_deg: float = 6.0
-  done_heading_deg: float = 14.0
-  done_s_overshoot_m: float = 4.0
+  # Camera-verified straight exit handoff thresholds
+  exit_min_dist_m: float = 4.0
+  exit_max_dist_m: float = 14.0
+  exit_aligned_hdg_deg: float = 6.0
+  exit_unwound_angle_deg: float = 20.0
+  exit_model_max_kappa: float = 0.015
+  exit_model_ready_s: float = 0.40
+  exit_handoff_blend_s: float = 0.45
   hud_update_period_s: float = 0.10
 
 
@@ -1182,6 +1193,7 @@ class RouteReplayObservation:
   left_road_edge_open_delta: float | None = None
   right_road_edge_open_delta: float | None = None
   vision_fp: tuple[int, ...] | None = None
+  imu_yaw_rad: float | None = None
 
 
 @dataclass(frozen=True)
@@ -1467,6 +1479,14 @@ class RouteReplayController:
     self._track_e = 0.0
     self._track_n = 0.0
     self._track_hdg_rad = 0.0
+    self._track_hdg_entry_rad = 0.0
+    self._prev_imu_yaw_rad: float | None = None
+    self._imu_yaw_accum_rad = 0.0
+    self._imu_yaw_reject_ticks = 0
+    self._exit_model_ready_s = 0.0
+    self._exit_blend_active = False
+    self._exit_blend_forced = False
+    self._exit_blend_elapsed_s = 0.0
     self._path_idx = 0
     self._tracking_time_s = 0.0
     self._total_yaw_deg = 0.0
@@ -1514,6 +1534,14 @@ class RouteReplayController:
     self._lon_bias_m = 0.0
     self._shift_e = 0.0
     self._shift_n = 0.0
+    self._track_hdg_entry_rad = 0.0
+    self._prev_imu_yaw_rad = None
+    self._imu_yaw_accum_rad = 0.0
+    self._imu_yaw_reject_ticks = 0
+    self._exit_model_ready_s = 0.0
+    self._exit_blend_active = False
+    self._exit_blend_forced = False
+    self._exit_blend_elapsed_s = 0.0
     self._path_idx = 0
     self._tracking_time_s = 0.0
     self._total_yaw_deg = 0.0
@@ -1853,11 +1881,12 @@ class RouteReplayController:
       self._reset_turn_tracking()
       self.phase = RouteReplayPhase.FOLLOWING_ROUTE
 
-    # 5. Active TRACKING (SE(2) anchor-locked + bounded GNSS fusion)
+    # 5. Active TRACKING (Pure SE(2) IMU + wheel-distance lock, camera-verified straight exit)
     if self.phase == RouteReplayPhase.TRACKING and self._active_turn is not None:
       turn = self._active_turn
       side_enum = RouteReplaySide.RIGHT if turn.side == 1 else RouteReplaySide.LEFT
-      desire_dir = TurnDirection.none if is_shadow else (TurnDirection.turnRight if turn.side == 1 else TurnDirection.turnLeft)
+      # Never inject Desire into modeld during Replay TRACKING (keep modelV2 lane-keeping ready for exit)
+      desire_dir = TurnDirection.none
 
       # Safety aborts (fail closed even in non-shadow modes)
       if not is_shadow:
@@ -1876,19 +1905,39 @@ class RouteReplayController:
 
       self._total_yaw_deg += math.degrees(obs.yaw_rate_rad_s) * obs.dt
 
-      # Propagate local SE(2) state via midpoint integration in turn ENU frame
+      # Propagate local SE(2) state via midpoint integration in turn ENU frame + EKF yaw anchor
       if 0.0 < obs.dt <= 0.1:
         mid_hdg = self._track_hdg_rad + 0.5 * obs.yaw_rate_rad_s * obs.dt
         self._track_e += obs.v_ego * obs.dt * math.sin(mid_hdg)
         self._track_n += obs.v_ego * obs.dt * math.cos(mid_hdg)
         self._track_hdg_rad = (self._track_hdg_rad + obs.yaw_rate_rad_s * obs.dt) % (2.0 * math.pi)
+        if obs.imu_yaw_rad is not None and math.isfinite(obs.imu_yaw_rad):
+          if self._prev_imu_yaw_rad is None:
+            self._prev_imu_yaw_rad = obs.imu_yaw_rad
+            self._imu_yaw_reject_ticks = 0
+          else:
+            dyaw = wrap_rad(obs.imu_yaw_rad - self._prev_imu_yaw_rad)
+            if abs(dyaw) <= math.radians(8.0):
+              self._prev_imu_yaw_rad = obs.imu_yaw_rad
+              self._imu_yaw_reject_ticks = 0
+              if abs(dyaw) > 1e-6:
+                self._imu_yaw_accum_rad += dyaw
+                hdg_ekf = (self._track_hdg_entry_rad + self._imu_yaw_accum_rad) % (2.0 * math.pi)
+                err = wrap_rad(hdg_ekf - self._track_hdg_rad)
+                if abs(err) <= math.radians(8.0):
+                  self._track_hdg_rad = (self._track_hdg_rad + 0.5 * err) % (2.0 * math.pi)
+            else:
+              self._imu_yaw_reject_ticks += 1
+              if self._imu_yaw_reject_ticks >= 5:
+                self._prev_imu_yaw_rad = obs.imu_yaw_rad
+                self._imu_yaw_reject_ticks = 0
 
-      # Bounded complementary GNSS correction (ignores noisy jumps mid-turn!)
+      # Record raw GNSS offset for multi-pass calibration; only pull SE(2) if gnss_corr_gain > 0
       ge_raw = 0.0
       gn_raw = 0.0
       if obs.pose_valid:
         ge_raw, gn_raw = latlon_to_enu(obs.rear_lat, obs.rear_lon, turn.anchor_lat, turn.anchor_lon)
-        if obs.gps_fused and obs.hacc_m <= cfg.max_gnss_corr_hacc_m:
+        if cfg.gnss_corr_gain > 0.0 and obs.gps_fused and obs.hacc_m <= cfg.max_gnss_corr_hacc_m:
           ge_adj, gn_adj = ge_raw - self._shift_e, gn_raw - self._shift_n
           err_dist = math.hypot(ge_adj - self._track_e, gn_adj - self._track_n)
           if err_dist <= cfg.max_gnss_corr_jump_m:
@@ -1902,6 +1951,11 @@ class RouteReplayController:
       idx = turn.closest_index(self._track_e, self._track_n, start_idx=self._path_idx, window=90)
       self._path_idx = idx
       s_ego = turn.pts_s[idx]
+      if idx == len(turn.pts_s) - 1:
+        th_end = turn.pts_theta_rad[-1]
+        ext_s = (self._track_e - turn.pts_e[-1]) * math.sin(th_end) + (self._track_n - turn.pts_n[-1]) * math.cos(th_end)
+        if ext_s > 0.0:
+          s_ego = turn.pts_s[-1] + ext_s
 
       ref_e, ref_n = turn.pts_e[idx], turn.pts_n[idx]
       ref_th = turn.pts_theta_rad[idx]
@@ -1945,10 +1999,48 @@ class RouteReplayController:
           cte_m=cte_m, hud_pts=hud_pts,
         )
 
-      # Completion check -> DONE
-      exit_hdg_err = abs(wrap_deg(turn.out_heading_deg - math.degrees(self._track_hdg_rad)))
-      if (s_ego >= turn.s_exit_local - 1.5 and exit_hdg_err <= cfg.done_heading_deg) or (
-          s_ego >= turn.s_exit_local + cfg.done_s_overshoot_m):
+      # Camera-verified straight exit handoff gate -> smooth cosine blend -> DONE
+      exit_hdg_err = abs(math.degrees(hdg_err_rad))
+      past_min_exit = s_ego >= turn.s_exit_local + cfg.exit_min_dist_m
+      past_max_exit = s_ego >= turn.s_exit_local + cfg.exit_max_dist_m
+      physically_straight = (
+        past_min_exit
+        and exit_hdg_err <= cfg.exit_aligned_hdg_deg
+        and abs(obs.steering_angle_deg) <= cfg.exit_unwound_angle_deg
+      )
+      model_straight = obs.model_valid and abs(mc) <= cfg.exit_model_max_kappa
+
+      immediate_cap_done = False
+      if not self._exit_blend_active:
+        if physically_straight and model_straight:
+          self._exit_model_ready_s += obs.dt
+        else:
+          self._exit_model_ready_s = 0.0
+
+        if self._exit_model_ready_s >= cfg.exit_model_ready_s:
+          self._exit_blend_active = True
+          self._exit_blend_forced = False
+          self._exit_blend_elapsed_s = 0.0
+        elif past_max_exit:
+          if model_straight:
+            self._exit_blend_active = True
+            self._exit_blend_forced = True
+            self._exit_blend_elapsed_s = 0.0
+          else:
+            immediate_cap_done = True
+      else:
+        # If camera-ready triggered early handoff and model spikes again before max cap, cancel blend and stay straight
+        if (not self._exit_blend_forced) and (not past_max_exit) and (
+            (not obs.model_valid) or abs(mc) > 2.0 * cfg.exit_model_max_kappa):
+          self._exit_blend_active = False
+          self._exit_blend_elapsed_s = 0.0
+          self._exit_model_ready_s = 0.0
+        elif past_max_exit and (not model_straight):
+          immediate_cap_done = True
+        else:
+          self._exit_blend_elapsed_s += obs.dt
+
+      if immediate_cap_done or (self._exit_blend_active and (is_shadow or self._exit_blend_elapsed_s >= cfg.exit_handoff_blend_s)):
         if self._entry_odom_snapshot is not None:
           self._pass_anchor_records[turn.turn_id] = self._entry_odom_snapshot
         if self.auto_calibrate and abs(cte_m) <= 2.2 and obs.hacc_m <= 2.5:
@@ -1959,7 +2051,7 @@ class RouteReplayController:
         self.phase = RouteReplayPhase.DONE
         return self._cmd(
           obs, override_active=False, hold_blinker_lat=not is_shadow,
-          desired_curvature=mc, reason="replay_turn_done",
+          desired_curvature=mc, reason="replay_exit_cap" if immediate_cap_done else "replay_turn_done",
           side=side_enum, desire_dir=TurnDirection.none, turn_id=turn.turn_id,
           cte_m=cte_m, hud_pts=(),
         )
@@ -1993,11 +2085,12 @@ class RouteReplayController:
         fb_limit = cfg.entry_fb_cap * (1.0 - t_entry) + 0.12 * t_entry
         kappa_raw = kappa_ff + _clamp(kappa_raw - kappa_ff, -fb_limit, fb_limit)
 
-      # Cosine exit blend back to live modelV2 near corner exit
-      if s_ego >= turn.s_exit_local - 4.5 and exit_hdg_err <= cfg.exit_blend_start_deg and obs.model_valid:
-        span = max(cfg.exit_blend_start_deg - cfg.exit_blend_end_deg, 1.0)
-        blend = _clamp((cfg.exit_blend_start_deg - exit_hdg_err) / span, 0.0, 1.0)
-        kappa_raw = (1.0 - blend) * kappa_raw + blend * mc
+      # Gated cosine exit blend back to live modelV2 only once exit readiness gate passes
+      if self._exit_blend_active:
+        u = _clamp(self._exit_blend_elapsed_s / max(cfg.exit_handoff_blend_s, 1e-3), 0.0, 1.0)
+        blend = 0.5 * (1.0 - math.cos(math.pi * u))
+        target_exit_k = _clamp(mc, -cfg.exit_model_max_kappa, cfg.exit_model_max_kappa) if obs.model_valid else 0.0
+        kappa_raw = (1.0 - blend) * kappa_raw + blend * target_exit_k
 
       k_max = cfg.max_kappa_right if turn.side == 1 else cfg.max_kappa_left
       v_eff = max(obs.v_ego, 1.5)
@@ -2012,12 +2105,13 @@ class RouteReplayController:
       self._last_cmd_curv = cmd_curv
 
       side_tag = "r" if turn.side == 1 else "l"
+      reason_str = "replay_exit_blend" if (self._exit_blend_active and not is_shadow) else f"replay_{obs.mode}_{side_tag}"
       return self._cmd(
         obs,
         override_active=not is_shadow,
         hold_blinker_lat=not is_shadow,
         desired_curvature=mc if is_shadow else cmd_curv,
-        reason=f"replay_{obs.mode}_{side_tag}",
+        reason=reason_str,
         side=side_enum,
         desire_dir=desire_dir,
         turn_id=turn.turn_id,
@@ -2128,13 +2222,21 @@ class RouteReplayController:
       self._track_e = shifted_e
       self._track_n = shifted_n
       self._track_hdg_rad = math.radians(obs.heading_deg)
+      self._track_hdg_entry_rad = self._track_hdg_rad
+      self._prev_imu_yaw_rad = obs.imu_yaw_rad if (obs.imu_yaw_rad is not None and math.isfinite(obs.imu_yaw_rad)) else None
+      self._imu_yaw_accum_rad = 0.0
+      self._imu_yaw_reject_ticks = 0
+      self._exit_model_ready_s = 0.0
+      self._exit_blend_active = False
+      self._exit_blend_forced = False
+      self._exit_blend_elapsed_s = 0.0
       self._tracking_time_s = 0.0
       self._total_yaw_deg = 0.0
       self._last_cmd_curv = obs.current_curvature
       self._pass_last_track_t = -math.inf
       if obs.pose_valid:
         self._entry_odom_snapshot = (self._cont_odom_e, self._cont_odom_n, self._lat_bias_m, obs.hacc_m)
-      enter_desire = TurnDirection.none if is_shadow else (TurnDirection.turnRight if turn.side == 1 else TurnDirection.turnLeft)
+      enter_desire = TurnDirection.none
       side_tag = "r" if turn.side == 1 else "l"
       return self._cmd(
         obs,

@@ -278,6 +278,19 @@ class ControlsExt(ModelStateBase):
         return imu_yaw
     return yaw_rate
 
+  @staticmethod
+  def _imu_yaw_rad(sm: messaging.SubMaster, calibrated_pose) -> float | None:
+    if calibrated_pose is None:
+      return None
+    try:
+      dm = sm['deviceMotion']
+      if not bool(dm.orientationNED.valid):
+        return None
+      yaw = float(calibrated_pose.orientation.yaw)
+      return yaw if math.isfinite(yaw) else None
+    except Exception:
+      return None
+
   def _update_fused_rear_pose(self, dt: float, v_ego: float, yaw_rate_rad_s: float) -> tuple[float, float, float, bool]:
     """Maintain smooth 100 Hz rear-axle (lat, lon, heading_deg) from 20 Hz gpsLocationSP + IMU."""
     now = time.monotonic()
@@ -524,6 +537,7 @@ class ControlsExt(ModelStateBase):
 
     st = self.route_replay.sync_state_from_disk(now)
     yaw_rate_rad_s = self._yaw_rate_rad_s(CS, current_curvature, calibrated_pose)
+    imu_yaw_rad = self._imu_yaw_rad(sm, calibrated_pose)
     rear_lat, rear_lon, heading_deg, pose_valid = self._update_fused_rear_pose(dt, float(CS.vEgo), yaw_rate_rad_s)
     le_y5, re_y5, le_std, re_std = self._road_edge_y_at_5m(model_v2)
     le_open, re_open = self._road_edge_opening_deltas(model_v2) if model_valid else (None, None)
@@ -558,6 +572,7 @@ class ControlsExt(ModelStateBase):
       left_road_edge_open_delta=le_open,
       right_road_edge_open_delta=re_open,
       vision_fp=vis_fp,
+      imu_yaw_rad=imu_yaw_rad,
     )
     cmd = self.route_replay.step(obs)
     self._publish_route_replay_hud(cmd, now)
