@@ -50,6 +50,7 @@ from openpilot.sunnypilot.selfdrive.controls.lib.route_replay_vision import (
   VisionFingerprintPublisher,
   compress_vision_hidden_state,
   cosine_similarity_int8,
+  match_edge_opening_profile,
   match_vision_keyframes,
   match_vision_sequence,
   read_replay_vision_fp,
@@ -79,8 +80,8 @@ def _corner_edge_open_delta(e: float, n: float) -> float:
   d_t0 = 60.0 - n  # distance remaining before turn 0 while approaching North (60 -> 0)
   flare = 0.6
   if abs(e) < 12.0 and -4.0 <= d_t0 <= 22.0:
-    # Curb visibly flares from +0.6 m (15m out) -> +4.8 m at turn entry (d_t0=0)
-    flare = 0.6 + 4.2 / (1.0 + math.exp((d_t0 - 4.0) / 2.2))
+    # Curb visibly flares from +0.6 m (20m out) -> +4.8 m at turn lead-in (d_t0=5m)
+    flare = 0.6 + 4.2 / (1.0 + math.exp((d_t0 - 9.0) / 2.2))
   return float(flare)
 
 
@@ -1132,6 +1133,205 @@ class TestRouteReplaySystem(unittest.TestCase):
       assert repair_recorded_route_turns(loaded)[1] == 0
       _, load_d_out, _, load_cte10 = _measure_turn_closure(loaded, 0)
       assert load_d_out <= 1.5 and abs(load_cte10) <= 0.25, (load_d_out, load_cte10)
+
+  def test_part05_gyro_scale_hdg_fusion_5m_leadin_and_straight_tail(self):
+    # 1. Verify Part 0.5 config defaults
+    cfg = RouteReplayConfig()
+    assert cfg.entry_lead_m == 5.0
+    assert cfg.exit_min_dist_m == 6.5
+    assert cfg.exit_max_dist_m == 14.0
+    assert cfg.gnss_corr_gain == 0.0
+    assert cfg.gnss_hdg_corr_gain == 1.0
+
+    # 2. Verify match_edge_opening_profile rejects DEC7_T2 widening ramp while accepting flat-baseline opening
+    lon_ramp, _ = match_edge_opening_profile(
+      live_s=[-14.0, -12.0, -10.0, -8.0, -6.0],
+      live_delta=[1.5, 1.8, 2.1, 2.4, 2.7],
+      rec_s=[-20.0, -18.0, -16.0, -14.0, -12.0, -10.0, -8.0, -6.0, -4.0],
+      rec_delta=[0.8, 1.3, 1.7, 2.0, 2.2, 2.5, 2.8, 3.0, 3.2],
+    )
+    assert lon_ramp is None, lon_ramp
+
+    lon_flare, _ = match_edge_opening_profile(
+      live_s=[-12.0, -10.0, -8.0, -6.0, -4.0],
+      live_delta=[0.65, 0.9, 1.6, 2.9, 4.1],
+      rec_s=[-20.0, -17.0, -14.0, -11.0, -8.0, -6.0, -4.0, -2.0],
+      rec_delta=[0.6, 0.65, 0.62, 0.7, 1.2, 2.4, 3.8, 4.6],
+    )
+    assert lon_flare is not None, lon_flare
+
+    # 3. Verify repair_recorded_route_turns refreshes stale out_heading_deg from route [rs+5..rs+15]
+    raw_clean = _simulate_commute_samples(self.REF_LAT, self.REF_LON, include_vision=True)
+    clean_route = build_recorded_route(raw_clean, name="part05_repair_test")
+    assert clean_route is not None and len(clean_route.turns) >= 1
+    t0 = clean_route.turns[0]
+    rot_err = math.radians(-3.0)
+    cr, sr = math.cos(rot_err), math.sin(rot_err)
+    bad_t0 = replace(
+      t0,
+      out_heading_deg=(t0.out_heading_deg + 0.8) % 360.0,
+      pts_e=tuple(e_ * cr + n_ * sr for e_, n_ in zip(t0.pts_e, t0.pts_n)),
+      pts_n=tuple(-e_ * sr + n_ * cr for e_, n_ in zip(t0.pts_e, t0.pts_n)),
+      pts_theta_rad=tuple(wrap_rad(th + rot_err) for th in t0.pts_theta_rad),
+    )
+    stale_route = replace(clean_route, turns=(bad_t0,) + clean_route.turns[1:])
+    rep_route, n_rep = repair_recorded_route_turns(stale_route)
+    assert n_rep >= 1, n_rep
+    rt0 = rep_route.turns[0]
+    assert abs(wrap_deg(rt0.out_heading_deg - t0.out_heading_deg)) <= 0.15, (rt0.out_heading_deg, t0.out_heading_deg)
+    ex_i = min(range(len(rt0.pts_s)), key=lambda k: abs(rt0.pts_s[k] - rt0.s_exit_local))
+    oa5 = min(range(ex_i, len(rt0.pts_s)), key=lambda k: abs(rt0.pts_s[k] - (rt0.s_exit_local + 5.0)))
+    ob13 = min(range(oa5, len(rt0.pts_s)), key=lambda k: abs(rt0.pts_s[k] - (rt0.s_exit_local + 13.0)))
+    th_out = bearing_rad_enu(rt0.pts_e[ob13] - rt0.pts_e[oa5], rt0.pts_n[ob13] - rt0.pts_n[oa5])
+    assert abs(math.degrees(wrap_rad(math.radians(rt0.out_heading_deg) - th_out))) <= 0.30
+    rep2, n_rep2 = repair_recorded_route_turns(rep_route)
+    assert n_rep2 == 0 and rep2 is rep_route, n_rep2
+
+    # 4. Closed-loop Tesla 1.14x / 0.30s lag turn with 0.965x IMU+gyro scale error, +1.2 m GPS lat drift,
+    #    heading-only GNSS fusion verification, and 5 m lead-in pre-entry blinker drift recovery
+    def _run_part05_sim(*, hdg_gain: float, preentry_drift: bool) -> dict[str, float | bool | None]:
+      with tempfile.TemporaryDirectory() as tmp_dir:
+        ctrl = RouteReplayController(
+          cfg=RouteReplayConfig(gnss_hdg_corr_gain=hdg_gain),
+          routes_dir=Path(tmp_dir) / "routes",
+          state_path=Path(tmp_dir) / "state.json",
+          async_io=False,
+        )
+        ctrl.mode = "blinker"
+        ctrl.auto_calibrate = False
+        ctrl.set_route(clean_route)
+        ctrl._route_idx = max(0, int(round(t0.s_route_entry)) - 26)
+
+        in_rad = math.radians(t0.in_heading_deg)
+        out_rad = math.radians(t0.out_heading_deg)
+        e = -26.0 * math.sin(in_rad)
+        n = -26.0 * math.cos(in_rad)
+        hdg = in_rad
+        dt = 0.02
+        ekf_yaw = hdg
+        ekf_zoh = hdg
+        kappa_act = 0.0
+        entered = False
+        done = False
+        entry_s_rel = None
+        max_entry_k = 0.0
+        max_world_cte = 0.0
+        max_arc_cte = 0.0
+        done_ex_err = 999.0
+        done_str_deg = 999.0
+        done_s_over_exit = -999.0
+        drift_e = 1.2 * math.cos(in_rad)
+        drift_n = -1.2 * math.sin(in_rad)
+
+        for step in range(2200):
+          rlat, rlon = enu_to_latlon(e + drift_e, n + drift_n, t0.anchor_lat, t0.anchor_lon)
+          fwd_rel = e * math.sin(in_rad) + n * math.cos(in_rad)
+          ti = t0.closest_index(e, n, start_idx=0, window=len(t0.pts_e))
+          rth = t0.pts_theta_rad[ti]
+          w_cte = abs((e - t0.pts_e[ti]) * math.cos(rth) - (n - t0.pts_n[ti]) * math.sin(rth))
+          s_rel = t0.pts_s[ti] - t0.s_entry_local
+
+          v = 5.0 if fwd_rel < -5.0 else 4.2
+          if step % 3 == 0:
+            ekf_zoh = ekf_yaw
+
+          cmd = ctrl.step(RouteReplayObservation(
+            dt=dt,
+            mode="blinker",
+            lat_ready=True,
+            v_ego=v,
+            yaw_rate_rad_s=0.965 * v * kappa_act,
+            current_curvature=kappa_act,
+            steering_angle_deg=-kappa_act * 2145.0,
+            left_blinker=False,
+            right_blinker=True,
+            left_blindspot=False,
+            right_blindspot=False,
+            driver_override=False,
+            model_curvature=0.0 if t0.pts_s[ti] >= t0.s_exit_local else 0.04,
+            model_valid=True,
+            rear_lat=rlat,
+            rear_lon=rlon,
+            heading_deg=math.degrees(hdg) % 360.0,
+            hacc_m=0.40,
+            gps_fused=True,
+            pose_valid=True,
+            lane_y0_m=0.0 if fwd_rel < -5.0 else None,
+            right_road_edge_y5=2.0,
+            left_road_edge_y5=-4.0,
+            right_road_edge_std=0.6 if fwd_rel < -5.0 else 2.5,
+            left_road_edge_std=0.6,
+            right_road_edge_open_delta=None,
+            vision_fp=None,
+            imu_yaw_rad=ekf_zoh,
+          ))
+
+          if cmd.phase == RouteReplayPhase.TRACKING:
+            if not entered:
+              entered = True
+              entry_s_rel = s_rel
+            if s_rel <= 0.0:
+              max_entry_k = max(max_entry_k, abs(cmd.desired_curvature))
+            else:
+              max_arc_cte = max(max_arc_cte, w_cte)
+            max_world_cte = max(max_world_cte, w_cte)
+          elif entered and cmd.phase == RouteReplayPhase.DONE:
+            done = True
+            done_ex_err = math.degrees(wrap_rad(hdg - out_rad))
+            done_str_deg = abs(-kappa_act * 2145.0)
+            done_s_over_exit = t0.pts_s[ti] - t0.s_exit_local
+            break
+
+          target_k = cmd.desired_curvature if cmd.override_active else 0.0
+          kappa_act += (dt / 0.30) * (1.14 * target_k - kappa_act)
+          mid = hdg + 0.5 * v * kappa_act * dt
+          e += v * math.sin(mid) * dt
+          n += v * math.cos(mid) * dt
+          hdg = (hdg + v * kappa_act * dt) % (2.0 * math.pi)
+          ekf_yaw = (ekf_yaw + 0.965 * v * kappa_act * dt) % (2.0 * math.pi)
+          if not entered and preentry_drift and -11.0 <= fwd_rel < -5.0:
+            fwd_next = e * math.sin(in_rad) + n * math.cos(in_rad)
+            frac = max(0.0, min(1.0, (fwd_next + 11.0) / 6.0))
+            hdg = (in_rad + math.radians(4.0 * frac)) % (2.0 * math.pi)
+            lat_off = -0.40 * frac
+            e = fwd_next * math.sin(in_rad) + lat_off * math.cos(in_rad)
+            n = fwd_next * math.cos(in_rad) - lat_off * math.sin(in_rad)
+            ekf_yaw = hdg
+
+        return {
+          "entered": entered,
+          "entry_s_rel": entry_s_rel,
+          "max_entry_k": max_entry_k,
+          "done": done,
+          "done_s_over_exit": done_s_over_exit,
+          "done_ex_err": done_ex_err,
+          "done_str_deg": done_str_deg,
+          "max_world_cte": max_world_cte,
+          "max_arc_cte": max_arc_cte,
+        }
+
+    # 4a. Gyro 0.965x under-read: heading-only GNSS fusion (1.0) eliminates exit overshoot vs control (0.0)
+    res_fused = _run_part05_sim(hdg_gain=1.0, preentry_drift=False)
+    assert res_fused["entered"] and res_fused["entry_s_rel"] is not None
+    assert -6.0 <= float(res_fused["entry_s_rel"]) <= -4.0, res_fused
+    assert res_fused["done"] is True
+    assert float(res_fused["done_s_over_exit"]) >= 6.5, res_fused
+    assert abs(float(res_fused["done_ex_err"])) <= 1.2, res_fused
+    assert abs(float(res_fused["done_str_deg"])) <= 10.0, res_fused
+    assert float(res_fused["max_world_cte"]) < 0.30, res_fused
+
+    res_nofuse = _run_part05_sim(hdg_gain=0.0, preentry_drift=False)
+    assert res_nofuse["done"] is True and abs(float(res_nofuse["done_ex_err"])) > 2.5, res_nofuse
+
+    # 4b. 5 m lead-in pre-entry blinker drift (+4 deg, -0.40 m) recovers smoothly before turn-in
+    res_drift = _run_part05_sim(hdg_gain=1.0, preentry_drift=True)
+    assert res_drift["entered"] and res_drift["entry_s_rel"] is not None
+    assert -6.0 <= float(res_drift["entry_s_rel"]) <= -4.0, res_drift
+    assert float(res_drift["max_entry_k"]) <= 0.095, res_drift
+    assert res_drift["done"] is True
+    assert float(res_drift["done_s_over_exit"]) >= 6.5, res_drift
+    assert abs(float(res_drift["done_ex_err"])) <= 1.5, res_drift
+    assert float(res_drift["max_arc_cte"]) < 0.30, res_drift
 
 
 if __name__ == "__main__":

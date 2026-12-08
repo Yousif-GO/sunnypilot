@@ -261,6 +261,10 @@ def match_edge_opening_profile(live_s: Sequence[float], live_delta: Sequence[flo
   r_ys = [float(p[1]) for p in rec_pairs]
   if (max(r_ys) - min(r_ys)) < min_span_m:
     return None, math.inf
+  # Reject gradual widening ramps whose baseline already shifts substantially before the corner flare
+  k_early = max(3, len(r_ys) // 3)
+  if (max(r_ys[:k_early]) - min(r_ys[:k_early])) > 0.85:
+    return None, math.inf
 
   n_steps = int(round((2.0 * max_shift_m) / max(step_m, 1e-3))) + 1
   shift_errs: list[tuple[float, float]] = []

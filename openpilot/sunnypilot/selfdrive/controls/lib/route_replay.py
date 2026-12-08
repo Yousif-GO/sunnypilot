@@ -16,6 +16,7 @@ and replays turns safely under lateral-only MADS control:
 """
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from enum import Enum
 import json
@@ -654,6 +655,16 @@ def _median_or_none(vals: list[float | None]) -> float | None:
   return clean[len(clean) // 2]
 
 
+def _exit_chord_indices(pts_s: Sequence[float], ex_i: int) -> tuple[int, int]:
+  """Select straight outgoing chord index pair past turn exit."""
+  n = len(pts_s)
+  tail_len = pts_s[-1] - pts_s[ex_i]
+  lo_off, hi_off = (5.0, min(13.0, tail_len)) if tail_len >= 8.0 else (1.0, 6.0)
+  o_a = min(range(ex_i, n), key=lambda k: abs(pts_s[k] - (pts_s[ex_i] + lo_off)))
+  o_b = min(range(o_a, n), key=lambda k: abs(pts_s[k] - (pts_s[ex_i] + hi_off)))
+  return o_a, o_b
+
+
 def _align_se2_segment_to_enu(
   odom_seg: list[tuple[float, float]],
   gps_anchor_xy: tuple[float, float],
@@ -706,8 +717,7 @@ def _align_se2_segment_to_enu(
 
   # Step B: Curvature-weighted angular sweep closure onto outgoing GPS heading
   if gps_out_hdg_rad is not None and math.isfinite(gps_out_hdg_rad) and x_i > e_i + 2:
-    o_a = min(range(x_i, n), key=lambda k: abs(seg_s[k] - (seg_s[x_i] + 1.0)))
-    o_b = min(range(o_a, n), key=lambda k: abs(seg_s[k] - (seg_s[x_i] + 6.0)))
+    o_a, o_b = _exit_chord_indices(seg_s, x_i)
     if math.hypot(rot_pts[o_b][0] - rot_pts[o_a][0], rot_pts[o_b][1] - rot_pts[o_a][1]) < 1.0:
       o_a = x_i
       o_b = min(n - 1, x_i + 4)
@@ -845,9 +855,9 @@ def build_recorded_route(
       j = i
       while j + 1 < n_1m and abs(kappa_1m[j + 1]) >= 0.010 and (kappa_1m[j + 1] * sign) >= 0:
         j += 1
-      # Expand left tightly (>= 0.018) so turn anchor matches real steering turn-in
+      # Expand left tightly (>= 0.022) so turn anchor matches real steering turn-in
       ls = i
-      while ls - 1 >= 0 and abs(kappa_1m[ls - 1]) >= 0.018 and (kappa_1m[ls - 1] * sign) >= 0:
+      while ls - 1 >= 0 and abs(kappa_1m[ls - 1]) >= 0.022 and (kappa_1m[ls - 1] * sign) >= 0:
         ls -= 1
       raw_segs.append((ls, j, sign))
       i = j + 1
@@ -884,8 +894,13 @@ def build_recorded_route(
     in_hdg_rad = bearing_rad_enu(xy_1m[in_b][0] - xy_1m[in_a][0], xy_1m[in_b][1] - xy_1m[in_a][1])
     in_hdg_deg = math.degrees(in_hdg_rad) % 360.0
 
-    out_a = min(n_1m - 2, rs + 2) if rs + 3 < n_1m else rs
-    out_b = min(n_1m - 1, rs + 14)
+    if rs + 8 < n_1m:
+      out_a = rs + 5
+    elif rs + 3 < n_1m:
+      out_a = min(n_1m - 2, rs + 2)
+    else:
+      out_a = rs
+    out_b = min(n_1m - 1, rs + 15)
     out_hdg_rad = bearing_rad_enu(xy_1m[out_b][0] - xy_1m[out_a][0], xy_1m[out_b][1] - xy_1m[out_a][1])
     out_hdg_deg = math.degrees(out_hdg_rad) % 360.0
 
@@ -1099,16 +1114,30 @@ def repair_recorded_route_turns(route: RecordedRoute) -> tuple[RecordedRoute, in
     th_in_turn = bearing_rad_enu(ide, idn) if math.hypot(ide, idn) >= 0.8 else in_rad
     d_in_deg = abs(math.degrees(wrap_rad(in_rad - th_in_turn)))
 
-    o_a = min(range(ex_i, n_pts), key=lambda k: abs(turn.pts_s[k] - (turn.pts_s[ex_i] + 1.0)))
-    o_b = min(range(o_a, n_pts), key=lambda k: abs(turn.pts_s[k] - (turn.pts_s[ex_i] + 6.0)))
+    o_a, o_b = _exit_chord_indices(turn.pts_s, ex_i)
     ode = turn.pts_e[o_b] - turn.pts_e[o_a]
     odn = turn.pts_n[o_b] - turn.pts_n[o_a]
+
+    out_deg = turn.out_heading_deg
+    out_rad = math.radians(out_deg)
+    n_r = len(route.pts_s)
+    if len(route.pts_e) == n_r and len(route.pts_n) == n_r and (route.pts_s[-1] - turn.s_route_exit) >= 8.0:
+      ex_r = min(range(n_r), key=lambda k: abs(route.pts_s[k] - turn.s_route_exit))
+      r_oa = min(range(ex_r, n_r), key=lambda k: abs(route.pts_s[k] - (turn.s_route_exit + 5.0)))
+      r_hi = min(route.pts_s[-1], turn.s_route_exit + 15.0)
+      r_ob = min(range(r_oa, n_r), key=lambda k: abs(route.pts_s[k] - r_hi))
+      r_de = route.pts_e[r_ob] - route.pts_e[r_oa]
+      r_dn = route.pts_n[r_ob] - route.pts_n[r_oa]
+      if math.hypot(r_de, r_dn) >= 1.0:
+        out_rad = bearing_rad_enu(r_de, r_dn)
+        out_deg = math.degrees(out_rad) % 360.0
+
     if math.hypot(ode, odn) >= 0.8:
       th_out_turn = bearing_rad_enu(ode, odn)
     else:
-      th_out_turn = turn.pts_theta_rad[ex_i] if len(turn.pts_theta_rad) == n_pts else math.radians(turn.out_heading_deg)
+      th_out_turn = turn.pts_theta_rad[ex_i] if len(turn.pts_theta_rad) == n_pts else out_rad
 
-    out_rad = math.radians(turn.out_heading_deg)
+    d_out_hdg_deg = abs(wrap_deg(out_deg - turn.out_heading_deg))
     d_out_deg = abs(math.degrees(wrap_rad(out_rad - th_out_turn)))
     cte_ex = (turn.pts_e[ex_i] - ex_dx) * math.cos(out_rad) - (turn.pts_n[ex_i] - ex_dy) * math.sin(out_rad)
 
@@ -1117,7 +1146,7 @@ def repair_recorded_route_turns(route: RecordedRoute) -> tuple[RecordedRoute, in
     ex10_dy = ex_dy + 10.0 * math.cos(out_rad)
     cte_ex10 = (e10 - ex10_dx) * math.cos(out_rad) - (n10 - ex10_dy) * math.sin(out_rad)
 
-    if d_in_deg <= 2.5 and d_out_deg <= 1.8 and abs(cte_ex) <= 0.50 and abs(cte_ex10) <= 0.75:
+    if d_in_deg <= 2.5 and d_out_hdg_deg <= 0.25 and d_out_deg <= 0.30 and abs(cte_ex) <= 0.50 and abs(cte_ex10) <= 0.75:
       new_turns.append(turn)
       continue
 
@@ -1146,6 +1175,7 @@ def repair_recorded_route_turns(route: RecordedRoute) -> tuple[RecordedRoute, in
 
     new_turns.append(replace(
       turn,
+      out_heading_deg=out_deg,
       s_entry_local=new_s_entry,
       s_exit_local=new_s_exit,
       pts_e=tuple(p[0] for p in t_xy),
@@ -1326,7 +1356,7 @@ class RouteReplayConfig:
   max_route_dist_m: float = 15.0
   max_route_hdg_deg: float = 35.0
   approach_lookahead_m: float = 35.0
-  entry_lead_m: float = 1.0
+  entry_lead_m: float = 5.0
   desire_lookahead_m: float = 28.0
 
   v_approach_max_ms: float = 8.5      # 30.6 km/h
@@ -1346,10 +1376,12 @@ class RouteReplayConfig:
   vision_min_bank_contrast: float = 0.16
   vision_seq_min_margin: float = 0.04
 
-  # Pure IMU + wheel-distance lock during TRACKING (zero mid-turn GNSS pull by default)
+  # Pure IMU + wheel-distance lock during TRACKING (zero mid-turn position pull by default;
+  # heading-only GNSS fusion absorbs IMU gyro scale factor under-read)
   max_gnss_corr_hacc_m: float = 1.2
   max_gnss_corr_jump_m: float = 1.5
   gnss_corr_gain: float = 0.0
+  gnss_hdg_corr_gain: float = 1.0
 
   # Pure-Pursuit + Feedforward + Stanley tracking gains (with smooth entry blend)
   pp_min_lookahead_m: float = 4.2
@@ -1378,7 +1410,7 @@ class RouteReplayConfig:
   curb_guard_gain: float = 0.08
 
   # Camera-verified straight exit handoff thresholds
-  exit_min_dist_m: float = 4.0
+  exit_min_dist_m: float = 6.5
   exit_max_dist_m: float = 14.0
   exit_aligned_hdg_deg: float = 6.0
   exit_unwound_angle_deg: float = 20.0
@@ -2171,8 +2203,19 @@ class RouteReplayController:
             self._track_e += k * (ge_adj - self._track_e)
             self._track_n += k * (gn_adj - self._track_n)
             g_hdg = math.radians(obs.heading_deg)
-            if obs.v_ego >= 1.5 and abs(wrap_rad(g_hdg - self._track_hdg_rad)) <= math.radians(15.0):
-              self._track_hdg_rad = (self._track_hdg_rad + k * wrap_rad(g_hdg - self._track_hdg_rad)) % (2.0 * math.pi)
+            hdg_diff = wrap_rad(g_hdg - self._track_hdg_rad)
+            if obs.v_ego >= 1.5 and abs(hdg_diff) <= math.radians(15.0):
+              dh = k * hdg_diff
+              self._track_hdg_rad = (self._track_hdg_rad + dh) % (2.0 * math.pi)
+              self._track_hdg_entry_rad = (self._track_hdg_entry_rad + dh) % (2.0 * math.pi)
+        elif cfg.gnss_hdg_corr_gain > 0.0 and obs.gps_fused and obs.hacc_m <= cfg.max_gnss_corr_hacc_m and obs.v_ego >= 1.5:
+          g_hdg = math.radians(obs.heading_deg)
+          hdg_diff = wrap_rad(g_hdg - self._track_hdg_rad)
+          if abs(hdg_diff) <= math.radians(15.0):
+            k_h = _clamp(cfg.gnss_hdg_corr_gain * obs.dt, 0.0, 0.08)
+            dh = k_h * hdg_diff
+            self._track_hdg_rad = (self._track_hdg_rad + dh) % (2.0 * math.pi)
+            self._track_hdg_entry_rad = (self._track_hdg_entry_rad + dh) % (2.0 * math.pi)
 
       idx = turn.closest_index(self._track_e, self._track_n, start_idx=self._path_idx, window=90)
       self._path_idx = idx
