@@ -1768,6 +1768,7 @@ class RouteReplayController:
     self._slot_left: tuple[BankTurn, float, float] | None = None
     self._last_bank_query_t = -math.inf
     self._last_bank_query_ll: tuple[float, float] | None = None
+    self._last_bank_gen: int = -1
     self._completed_bank_uids: dict[str, tuple[float, float, float]] = {}
     self._yielded_bank_uids: dict[str, tuple[float, float]] = {}
     self._sim_t = 0.0
@@ -1867,7 +1868,10 @@ class RouteReplayController:
     if (now - self._last_state_poll_t) < 0.50:
       return self._cached_state
     self._last_state_poll_t = now
-    if self.turn_bank.sync_from_disk():
+    self.harvester.request_sync()
+    cur_gen = int(self.turn_bank.cached_stats().get("generation", 0))
+    if cur_gen != self._last_bank_gen:
+      self._last_bank_gen = cur_gen
       self._last_bank_query_t = -math.inf
     try:
       if self.state_path.exists():
@@ -1893,13 +1897,18 @@ class RouteReplayController:
       src_req = "bank"
     sel_id = str(st.get("selected_route_id", "")).strip()
     self.auto_calibrate = bool(st.get("auto_calibrate", True))
-    self.auto_learn = bool(st.get("auto_learn", True))
+    new_auto_learn = bool(st.get("auto_learn", True))
+    if new_auto_learn != self.auto_learn:
+      self.auto_learn = new_auto_learn
+      self.harvester.reset()
 
     if src_req != self.source_mode:
       self.source_mode = src_req
       self._active_turn = None
       self._slot_right = None
       self._slot_left = None
+      self._route_idx = None
+      self._off_route_ticks = 0
       self._last_bank_query_t = -math.inf
       self._reset_turn_tracking()
       if self.phase not in (RouteReplayPhase.OFF, RouteReplayPhase.RECORDING):
@@ -1910,6 +1919,7 @@ class RouteReplayController:
       self.mode = mode_req
       self._active_turn = None
       self._reset_turn_tracking()
+      self.harvester.reset()
       self.recorder.start(rec_name)
       return
 
@@ -1920,13 +1930,18 @@ class RouteReplayController:
         cur["selected_route_id"] = saved.route_id
         cur["save_seq"] = int(cur.get("save_seq", 0)) + 1
         save_replay_state(cur, self.state_path)
-        self.turn_bank.import_recorded_route(saved)
-        self.set_route(saved)
+        self.harvester.request_import_route(saved)
 
       self.recorder.stop_and_save(on_saved=_on_saved)
+      self.harvester.reset()
       self.phase = RouteReplayPhase.OFF
 
+    prev_mode = self.mode
     self.mode = mode_req
+    if self.phase == RouteReplayPhase.TRACKING and prev_mode == "shadow" and mode_req in ("blinker", "auto"):
+      self.phase = RouteReplayPhase.FOLLOWING_ROUTE
+      self._active_turn = None
+      self._reset_turn_tracking()
     if self.source_mode == "route" and sel_id and sel_id != self._loaded_route_id:
       loaded = load_saved_route(sel_id, self.routes_dir)
       if loaded is not None:
@@ -1963,7 +1978,7 @@ class RouteReplayController:
            avail_left_m: float | None = None,
            active_shadow_only: bool = False) -> RouteReplayCommand:
     suppress = bool(self.recorder.active or (obs.mode != "off" and self.mode != "off"))
-    b_stats = self.turn_bank.stats() if self.source_mode == "bank" else {"turns": 0, "cells": 0}
+    b_stats = self.turn_bank.cached_stats() if self.source_mode == "bank" else {"turns": 0, "cells": 0}
     cal_p = self.route.cal_passes if (self.source_mode == "route" and self.route is not None) else (
       self._active_turn.cal_passes if self._active_turn is not None else 1
     )
@@ -2010,9 +2025,11 @@ class RouteReplayController:
       self._yielded_bank_uids[turn.turn_uid] = (turn.anchor_lat, turn.anchor_lon)
       if reason == "driver_override" and self.auto_learn:
         s_ego_now = turn.pts_s[min(self._path_idx, len(turn.pts_s) - 1)] if turn.pts_s else 0.0
-        self.harvester.mark_interrupted_turn(
-          turn.turn_uid, turn.side, turn.out_heading_deg, override_s=s_ego_now, now=self._sim_t,
-        )
+        # Only attribute interruption to curve learning if override occurred BEFORE turn exit
+        if s_ego_now < turn.s_exit_local and self.harvester._state != "EXITING":
+          self.harvester.mark_interrupted_turn(
+            turn.turn_uid, turn.side, turn.out_heading_deg, override_s=s_ego_now, now=self._sim_t,
+          )
     self.phase = RouteReplayPhase.YIELDED
     self._yielded_turn_id = tid
     self._active_turn = None
@@ -2225,13 +2242,27 @@ class RouteReplayController:
     elif self._last_bank_query_ll is None:
       need_query = True
 
+    cur_gen = int(self.turn_bank.cached_stats().get("generation", 0))
+    if cur_gen != self._last_bank_gen:
+      self._last_bank_gen = cur_gen
+      need_query = True
+
     if need_query:
       excl = self._prune_bank_cooldowns(obs.rear_lat, obs.rear_lon)
-      self._slot_right, self._slot_left = self.turn_bank.query_upcoming_turns(
+      slot_r, slot_l, missing = self.turn_bank.query_upcoming_turns_cached(
         obs.rear_lat, obs.rear_lon, obs.heading_deg,
         max_lookahead_m=45.0, min_lookahead_m=-4.5, max_lat_corridor_m=6.5, max_hdg_err_deg=30.0,
         exclude_uids=excl,
       )
+      if missing:
+        self.harvester.request_prefetch(missing)
+        if not self.harvester.async_io:
+          slot_r, slot_l, _ = self.turn_bank.query_upcoming_turns_cached(
+            obs.rear_lat, obs.rear_lon, obs.heading_deg,
+            max_lookahead_m=45.0, min_lookahead_m=-4.5, max_lat_corridor_m=6.5, max_hdg_err_deg=30.0,
+            exclude_uids=excl,
+          )
+      self._slot_right, self._slot_left = slot_r, slot_l
       self._last_bank_query_t = self._sim_t
       self._last_bank_query_ll = (obs.rear_lat, obs.rear_lon)
 
@@ -2362,6 +2393,8 @@ class RouteReplayController:
 
       # Safety aborts (fail closed even in non-shadow modes)
       if not is_shadow:
+        if isinstance(turn, BankTurn) and turn.trust_state != "ready":
+          return self._yield_turn(obs, "shadow_only")
         if obs.driver_override:
           return self._yield_turn(obs, "driver_override")
         if (turn.side == 1 and obs.right_blindspot) or (turn.side == -1 and obs.left_blindspot):
@@ -2525,8 +2558,8 @@ class RouteReplayController:
       if immediate_cap_done or (self._exit_blend_active and (is_shadow or self._exit_blend_elapsed_s >= cfg.exit_handoff_blend_s)):
         if isinstance(turn, BankTurn):
           self._completed_bank_uids[turn.turn_uid] = (turn.anchor_lat, turn.anchor_lon, self._sim_t)
-          # Clean autonomous replay refines anchor/baselines/vision ONLY; shadow is harvested by PassiveTurnHarvester
-          if not is_shadow and abs(cte_m) <= 2.2 and obs.hacc_m <= 2.5:
+          # Clean autonomous replay refines anchor/baselines/vision ONLY when auto_learn is enabled; shadow is harvested by PassiveTurnHarvester
+          if not is_shadow and self.auto_learn and abs(cte_m) <= 2.2 and obs.hacc_m <= 2.5:
             uid_done = turn.turn_uid
             samples_copy = list(self._pass_buf)
             auto_cal_flag = self.auto_calibrate
@@ -2639,16 +2672,21 @@ class RouteReplayController:
 
       right_sig = obs.right_blinker and not obs.left_blinker
       left_sig = obs.left_blinker and not obs.right_blinker
+      any_blinker = bool(obs.left_blinker or obs.right_blinker)
       chosen_slot: tuple[BankTurn, float, float] | None = None
-      if right_sig and slot_r is not None:
+      if right_sig:
         chosen_slot = slot_r
-      elif left_sig and slot_l is not None:
+      elif left_sig:
         chosen_slot = slot_l
-      else:
-        # Unblinkered preview (nearest slot) + strict auto-mode eligibility check
+      elif not any_blinker:
+        # Unblinkered preview (prefer ready over shadow_only) + strict auto-mode eligibility check
         r_ready = slot_r is not None and slot_r[0].trust_state == "ready"
         l_ready = slot_l is not None and slot_l[0].trust_state == "ready"
-        if slot_r is not None and (slot_l is None or slot_r[1] <= slot_l[1]):
+        if r_ready and not l_ready:
+          chosen_slot = slot_r
+        elif l_ready and not r_ready:
+          chosen_slot = slot_l
+        elif slot_r is not None and (slot_l is None or slot_r[1] <= slot_l[1]):
           chosen_slot = slot_r
         else:
           chosen_slot = slot_l
@@ -2656,7 +2694,17 @@ class RouteReplayController:
           if chosen_slot[0].trust_state == "ready" and chosen_slot[0].clean_passes >= 2:
             bank_auto_allowed = True
 
-      assert chosen_slot is not None
+      if chosen_slot is None:
+        # Directional blinker active for a side with no saved turn (or hazard lights active) -> never steer opposite!
+        self.phase = RouteReplayPhase.FOLLOWING_ROUTE
+        self._active_turn = None
+        self._reset_turn_tracking()
+        return self._cmd(
+          obs, override_active=False, hold_blinker_lat=False, desired_curvature=mc,
+          reason="bank_blinker_no_turn",
+          avail_right_m=avail_r_m, avail_left_m=avail_l_m,
+        )
+
       upcoming, raw_dist, r_cte = chosen_slot
       s_rel_gps = -raw_dist
       active_shadow_only = (upcoming.trust_state != "ready")
@@ -2699,7 +2747,7 @@ class RouteReplayController:
     same_active = False
     if self._active_turn is not None:
       if isinstance(self._active_turn, BankTurn) and isinstance(upcoming, BankTurn):
-        same_active = (self._active_turn.turn_uid == upcoming.turn_uid)
+        same_active = (self._active_turn is upcoming)
       elif not isinstance(self._active_turn, BankTurn) and not isinstance(upcoming, BankTurn):
         same_active = (self._active_turn.turn_id == upcoming.turn_id)
     if not same_active:

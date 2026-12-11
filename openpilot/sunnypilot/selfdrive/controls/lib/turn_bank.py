@@ -597,8 +597,19 @@ class BankTurn:
   @classmethod
   def from_dict(cls, d: dict[str, Any]) -> BankTurn | None:
     try:
-      n = len(d["pts_e"])
-      if n < 8:
+      pts_e = tuple(float(x) for x in d["pts_e"])
+      pts_n = tuple(float(x) for x in d["pts_n"])
+      pts_s = tuple(float(x) for x in d["pts_s"])
+      pts_th = tuple(float(x) for x in d["pts_theta_rad"])
+      pts_k = tuple(float(x) for x in d["pts_kappa"])
+      pts_v = tuple(float(x) for x in d["pts_v_ms"])
+      n = len(pts_e)
+      if n < 8 or not (len(pts_n) == len(pts_s) == len(pts_th) == len(pts_k) == len(pts_v) == n):
+        return None
+      if not all(math.isfinite(x) for seq in (pts_e, pts_n, pts_s, pts_th, pts_k, pts_v) for x in seq):
+        return None
+      side = int(d["side"])
+      if side not in (-1, 1):
         return None
       exps: list[VisionExperience] = []
       for ed in d.get("vis_experiences", ()) or ():
@@ -610,11 +621,13 @@ class BankTurn:
       ne = min(len(raw_es), len(raw_ed))
       lat = float(d["anchor_lat"])
       lon = float(d["anchor_lon"])
+      if not (math.isfinite(lat) and math.isfinite(lon)):
+        return None
       return cls(
         version=int(d.get("version", 1)),
         turn_uid=str(d["turn_uid"]),
         cell_key=str(d.get("cell_key") or cell_key_for_latlon(lat, lon)),
-        side=int(d["side"]),
+        side=side,
         desire=str(d["desire"]),
         anchor_lat=lat,
         anchor_lon=lon,
@@ -623,12 +636,12 @@ class BankTurn:
         delta_heading_deg=float(d["delta_heading_deg"]),
         s_entry_local=float(d["s_entry_local"]),
         s_exit_local=float(d["s_exit_local"]),
-        pts_e=tuple(float(x) for x in d["pts_e"]),
-        pts_n=tuple(float(x) for x in d["pts_n"]),
-        pts_s=tuple(float(x) for x in d["pts_s"]),
-        pts_theta_rad=tuple(float(x) for x in d["pts_theta_rad"]),
-        pts_kappa=tuple(float(x) for x in d["pts_kappa"]),
-        pts_v_ms=tuple(float(x) for x in d["pts_v_ms"]),
+        pts_e=pts_e,
+        pts_n=pts_n,
+        pts_s=pts_s,
+        pts_theta_rad=pts_th,
+        pts_kappa=pts_k,
+        pts_v_ms=pts_v,
         approach_lane_y0_m=float(d["approach_lane_y0_m"]) if d.get("approach_lane_y0_m") is not None else None,
         approach_edge_side_y5_m=float(d["approach_edge_side_y5_m"]) if d.get("approach_edge_side_y5_m") is not None else None,
         approach_edge_s=tuple(float(raw_es[i]) for i in range(ne)),
@@ -663,7 +676,7 @@ class BankTurn:
       ),)
     passes = max(1, int(getattr(turn, "cal_passes", 1)))
     side_tag = "r" if int(turn.side) == 1 else "l"
-    hdg_b = int(round((float(turn.in_heading_deg) % 360.0) / 15.0)) * 15
+    hdg_b = (int(round((float(turn.in_heading_deg) % 360.0) / 15.0)) * 15) % 360
     uid = turn_uid or f"tb_{ck}_{side_tag}_{hdg_b:03d}_{int(now * 1000) % 1_000_000:06d}"
     return cls(
       turn_uid=uid,
@@ -937,22 +950,46 @@ def merge_bank_turns(
 
 
 class TurnBankStore:
-  """Spatial-grid sharded local turn submap bank with cross-process flock safety."""
+  """Spatial-grid sharded local turn submap bank with cross-process flock & lock-free main-thread reads."""
 
   def __init__(self, bank_dir: Path = DEFAULT_TURN_BANK_DIR, routes_dir: Path | None = None) -> None:
     self.bank_dir = Path(bank_dir)
     self.index_path = self.bank_dir / "index.json"
     self.lock_path = self.bank_dir / ".bank.lock"
     self._routes_dir = Path(routes_dir) if routes_dir is not None else None
-    self._index_sig: tuple[int, int] | None = None
+    self._lock = threading.RLock()
+    self._index_sig: tuple[int, int, int] | None = None
     self._generation: int = 0
     self._last_updated_uid: str = ""
     self._meta_by_uid: dict[str, BankTurnMeta] = {}
     self._cell_cache: OrderedDict[str, dict[str, BankTurn]] = OrderedDict()
+    # Immutable snapshots published atomically for zero-I/O, lock-free 100 Hz main-thread reads
+    self._stats_snapshot: dict[str, Any] = {
+      "turns": 0,
+      "cells": 0,
+      "generation": 0,
+      "last_updated_turn_uid": "",
+      "can_rollback": False,
+    }
+    self._cell_snapshots: dict[str, tuple[BankTurn, ...]] = {}
 
     if self._routes_dir is not None and not self.index_path.exists() and self._routes_dir.exists():
       self._auto_migrate_routes(self._routes_dir)
     self.sync_from_disk(force=True)
+
+  def _publish_snapshots_unlocked(self) -> None:
+    cells = {m.cell_key for m in self._meta_by_uid.values()}
+    has_rollback = False
+    if self._last_updated_uid and self._last_updated_uid in self._meta_by_uid:
+      has_rollback = self._meta_by_uid[self._last_updated_uid].has_backup
+    self._stats_snapshot = {
+      "turns": len(self._meta_by_uid),
+      "cells": len(cells),
+      "generation": self._generation,
+      "last_updated_turn_uid": self._last_updated_uid,
+      "can_rollback": has_rollback,
+    }
+    self._cell_snapshots = {ck: tuple(td.values()) for ck, td in self._cell_cache.items()}
 
   @contextmanager
   def _file_lock(self):
@@ -969,10 +1006,12 @@ class TurnBankStore:
     self._generation = 0
     self._last_updated_uid = ""
     if not self.index_path.exists():
+      self._publish_snapshots_unlocked()
       return
     try:
       raw = json.loads(self.index_path.read_text(encoding="utf-8"))
       if not isinstance(raw, dict):
+        self._publish_snapshots_unlocked()
         return
       self._generation = int(raw.get("generation", 0))
       self._last_updated_uid = str(raw.get("last_updated_turn_uid", ""))
@@ -982,6 +1021,7 @@ class TurnBankStore:
           self._meta_by_uid[meta.turn_uid] = meta
     except Exception:
       self._meta_by_uid.clear()
+    self._publish_snapshots_unlocked()
 
   def _save_index_unlocked(self) -> None:
     self._generation += 1
@@ -994,32 +1034,35 @@ class TurnBankStore:
     _atomic_write_json(self.index_path, payload)
     try:
       st = self.index_path.stat()
-      self._index_sig = (st.st_mtime_ns, st.st_size)
+      self._index_sig = (st.st_mtime_ns, st.st_ino, st.st_size)
     except Exception:
       self._index_sig = None
+    self._publish_snapshots_unlocked()
 
   def sync_from_disk(self, *, force: bool = False) -> bool:
     """Reload index & invalidate LRU cache if another process mutated index.json."""
-    try:
-      if not self.index_path.exists():
-        if force or self._index_sig is not None:
-          self._index_sig = None
-          self._meta_by_uid.clear()
-          self._cell_cache.clear()
-          self._last_updated_uid = ""
-          self._generation = 0
-          return True
+    with self._lock:
+      try:
+        if not self.index_path.exists():
+          if force or self._index_sig is not None:
+            self._index_sig = None
+            self._meta_by_uid.clear()
+            self._cell_cache.clear()
+            self._last_updated_uid = ""
+            self._generation = 0
+            self._publish_snapshots_unlocked()
+            return True
+          return False
+        st = self.index_path.stat()
+        sig = (st.st_mtime_ns, st.st_ino, st.st_size)
+        if not force and sig == self._index_sig:
+          return False
+        self._index_sig = sig
+        self._cell_cache.clear()
+        self._load_index_unlocked()
+        return True
+      except Exception:
         return False
-      st = self.index_path.stat()
-      sig = (st.st_mtime_ns, st.st_size)
-      if not force and sig == self._index_sig:
-        return False
-      self._index_sig = sig
-      self._load_index_unlocked()
-      self._cell_cache.clear()
-      return True
-    except Exception:
-      return False
 
   def _load_cell_unlocked(self, cell_key: str) -> dict[str, BankTurn]:
     if cell_key in self._cell_cache:
@@ -1040,6 +1083,7 @@ class TurnBankStore:
     self._cell_cache[cell_key] = turns
     while len(self._cell_cache) > MAX_CACHED_CELLS:
       self._cell_cache.popitem(last=False)
+    self._publish_snapshots_unlocked()
     return turns
 
   def _save_cell_unlocked(self, cell_key: str, turns: dict[str, BankTurn]) -> None:
@@ -1048,36 +1092,41 @@ class TurnBankStore:
       if p.exists():
         p.unlink()
       self._cell_cache.pop(cell_key, None)
+      self._publish_snapshots_unlocked()
       return
     _atomic_write_json(p, {"version": 1, "cell_key": cell_key, "turns": [t.to_dict() for t in turns.values()]})
     self._cell_cache[cell_key] = dict(turns)
     self._cell_cache.move_to_end(cell_key)
+    self._publish_snapshots_unlocked()
 
   def _neighbor_cell_keys(self, lat: float, lon: float) -> list[str]:
     cx, cy = cell_coords_for_latlon(lat, lon)
     return [f"cell_{cx + dx}_{cy + dy}" for dx in (-1, 0, 1) for dy in (-1, 0, 1)]
 
+  def cached_stats(self) -> dict[str, Any]:
+    """O(1) lock-free, zero-I/O stats snapshot safe for 100 Hz controlsd main thread."""
+    return dict(self._stats_snapshot)
+
+  def prefetch_cells(self, cell_keys: list[str] | set[str]) -> None:
+    """Load missing grid cells into RAM cache (call from background I/O thread)."""
+    with self._lock:
+      for ck in cell_keys:
+        if ck not in self._cell_cache:
+          self._load_cell_unlocked(ck)
+
   def stats(self) -> dict[str, Any]:
-    self.sync_from_disk()
-    cells = {m.cell_key for m in self._meta_by_uid.values()}
-    has_rollback = False
-    if self._last_updated_uid and self._last_updated_uid in self._meta_by_uid:
-      has_rollback = self._meta_by_uid[self._last_updated_uid].has_backup
-    return {
-      "turns": len(self._meta_by_uid),
-      "cells": len(cells),
-      "generation": self._generation,
-      "last_updated_turn_uid": self._last_updated_uid,
-      "can_rollback": has_rollback,
-    }
+    with self._lock:
+      self.sync_from_disk()
+      return dict(self._stats_snapshot)
 
   def get_turn(self, turn_uid: str) -> BankTurn | None:
-    self.sync_from_disk()
-    meta = self._meta_by_uid.get(turn_uid)
-    if meta is None:
-      return None
-    cell_turns = self._load_cell_unlocked(meta.cell_key)
-    return cell_turns.get(turn_uid)
+    with self._lock:
+      self.sync_from_disk()
+      meta = self._meta_by_uid.get(turn_uid)
+      if meta is None:
+        return None
+      cell_turns = self._load_cell_unlocked(meta.cell_key)
+      return cell_turns.get(turn_uid)
 
   def _find_matching_unlocked(self, cand: BankTurn) -> BankTurn | None:
     best: BankTurn | None = None
@@ -1103,8 +1152,9 @@ class TurnBankStore:
     return best
 
   def find_matching_turn(self, cand: BankTurn) -> BankTurn | None:
-    self.sync_from_disk()
-    return self._find_matching_unlocked(cand)
+    with self._lock:
+      self.sync_from_disk()
+      return self._find_matching_unlocked(cand)
 
   def upsert_turn(
     self,
@@ -1116,7 +1166,7 @@ class TurnBankStore:
     median_hacc_m: float = 1.0,
   ) -> tuple[BankTurn | None, str]:
     """Insert a brand-new BankTurn or merge into matching existing BankTurn."""
-    with self._file_lock():
+    with self._file_lock(), self._lock:
       self._load_index_unlocked()
       self._cell_cache.clear()
 
@@ -1130,11 +1180,14 @@ class TurnBankStore:
 
       if existing is None:
         if median_hacc_m > 4.5:
+          self._publish_snapshots_unlocked()
           return None, "rejected_hacc"
         ck = cell_key_for_latlon(cand.anchor_lat, cand.anchor_lon)
         uid = cand.turn_uid
-        if uid in self._meta_by_uid:
-          uid = f"{uid}_{len(self._meta_by_uid)}"
+        suffix = len(self._meta_by_uid)
+        while uid in self._meta_by_uid:
+          uid = f"{cand.turn_uid}_{suffix}"
+          suffix += 1
         stored = replace(cand, turn_uid=uid, cell_key=ck)
         cell_turns = self._load_cell_unlocked(ck)
         cell_turns[uid] = stored
@@ -1186,7 +1239,7 @@ class TurnBankStore:
 
   def record_unresolved_override(self, turn_uid: str) -> BankTurn | None:
     """Increment consecutive_overrides; downgrade to shadow_only at >= 3."""
-    with self._file_lock():
+    with self._file_lock(), self._lock:
       self._load_index_unlocked()
       self._cell_cache.clear()
       meta = self._meta_by_uid.get(turn_uid)
@@ -1220,7 +1273,7 @@ class TurnBankStore:
     max_med_hacc_m: float = 2.5,
   ) -> BankTurn | None:
     """Clean autonomous DONE hook: refines anchor, approach baselines, and vision experience ONLY (never curve shape)."""
-    with self._file_lock():
+    with self._file_lock(), self._lock:
       self._load_index_unlocked()
       self._cell_cache.clear()
       meta = self._meta_by_uid.get(turn_uid)
@@ -1307,7 +1360,7 @@ class TurnBankStore:
 
   def rollback_last_update(self) -> BankTurn | None:
     """Restore prev_backup on index.json's last_updated_turn_uid."""
-    with self._file_lock():
+    with self._file_lock(), self._lock:
       self._load_index_unlocked()
       self._cell_cache.clear()
       uid = self._last_updated_uid
@@ -1336,7 +1389,7 @@ class TurnBankStore:
 
   def clear_bank(self) -> int:
     """Remove all cell files and reset index.json."""
-    with self._file_lock():
+    with self._file_lock(), self._lock:
       self._load_index_unlocked()
       removed = len(self._meta_by_uid)
       if self.bank_dir.exists():
@@ -1351,6 +1404,89 @@ class TurnBankStore:
       self._save_index_unlocked()
       return removed
 
+  @staticmethod
+  def _select_upcoming_from_turns(
+    turns_iter: Any,
+    lat: float,
+    lon: float,
+    heading_deg: float,
+    *,
+    max_lookahead_m: float = 45.0,
+    min_lookahead_m: float = -4.5,
+    max_lat_corridor_m: float = 6.5,
+    max_hdg_err_deg: float = 30.0,
+    exclude_uids: set[str] | None = None,
+  ) -> tuple[tuple[BankTurn, float, float] | None, tuple[BankTurn, float, float] | None]:
+    excl = exclude_uids or set()
+    best_r_ready: tuple[BankTurn, float, float] | None = None
+    best_l_ready: tuple[BankTurn, float, float] | None = None
+    best_r_shadow: tuple[BankTurn, float, float] | None = None
+    best_l_shadow: tuple[BankTurn, float, float] | None = None
+
+    for turn in turns_iter:
+      if turn.turn_uid in excl:
+        continue
+      if abs(wrap_deg(heading_deg - turn.in_heading_deg)) > max_hdg_err_deg:
+        continue
+      ego_e, ego_n = latlon_to_enu(lat, lon, turn.anchor_lat, turn.anchor_lon)
+      in_rad = math.radians(turn.in_heading_deg)
+      fwd_rel = ego_e * math.sin(in_rad) + ego_n * math.cos(in_rad)
+      lat_rel = ego_e * math.cos(in_rad) - ego_n * math.sin(in_rad)
+      dist_to_entry = -fwd_rel
+      if not (min_lookahead_m <= dist_to_entry <= max_lookahead_m):
+        continue
+      if abs(lat_rel) > max_lat_corridor_m:
+        continue
+      cand_tuple = (turn, dist_to_entry, lat_rel)
+      is_ready = (turn.trust_state == "ready")
+      if turn.side == 1:
+        if is_ready:
+          if best_r_ready is None or dist_to_entry < best_r_ready[1]:
+            best_r_ready = cand_tuple
+        elif best_r_shadow is None or dist_to_entry < best_r_shadow[1]:
+          best_r_shadow = cand_tuple
+      elif turn.side == -1:
+        if is_ready:
+          if best_l_ready is None or dist_to_entry < best_l_ready[1]:
+            best_l_ready = cand_tuple
+        elif best_l_shadow is None or dist_to_entry < best_l_shadow[1]:
+          best_l_shadow = cand_tuple
+
+    return (best_r_ready if best_r_ready is not None else best_r_shadow,
+            best_l_ready if best_l_ready is not None else best_l_shadow)
+
+  def query_upcoming_turns_cached(
+    self,
+    lat: float,
+    lon: float,
+    heading_deg: float,
+    *,
+    max_lookahead_m: float = 45.0,
+    min_lookahead_m: float = -4.5,
+    max_lat_corridor_m: float = 6.5,
+    max_hdg_err_deg: float = 30.0,
+    exclude_uids: set[str] | None = None,
+  ) -> tuple[tuple[BankTurn, float, float] | None, tuple[BankTurn, float, float] | None, list[str]]:
+    """Lock-free, zero-I/O 3x3 cell query against RAM snapshots; also returns uncached neighbor cell keys."""
+    snaps = self._cell_snapshots
+    missing: list[str] = []
+    loaded_turns: list[BankTurn] = []
+    for ck in self._neighbor_cell_keys(lat, lon):
+      tup = snaps.get(ck)
+      if tup is None:
+        missing.append(ck)
+      else:
+        loaded_turns.extend(tup)
+    slot_r, slot_l = self._select_upcoming_from_turns(
+      loaded_turns, lat, lon, heading_deg,
+      max_lookahead_m=max_lookahead_m,
+      min_lookahead_m=min_lookahead_m,
+      max_lat_corridor_m=max_lat_corridor_m,
+      max_hdg_err_deg=max_hdg_err_deg,
+      exclude_uids=exclude_uids,
+    )
+    return slot_r, slot_l, missing
+
   def query_upcoming_turns(
     self,
     lat: float,
@@ -1363,51 +1499,20 @@ class TurnBankStore:
     max_hdg_err_deg: float = 30.0,
     exclude_uids: set[str] | None = None,
   ) -> tuple[tuple[BankTurn, float, float] | None, tuple[BankTurn, float, float] | None]:
-    """Query 3x3 cells around ego; returns ((right_turn, dist_m, lat_m), (left_turn, dist_m, lat_m)).
-
-    Strictly prefers `trust_state == "ready"` over `"shadow_only"` per side so a downgraded turn
-    never masks a healthy ready turn further ahead.
-    """
-    self.sync_from_disk()
-    excl = exclude_uids or set()
-    best_r_ready: tuple[BankTurn, float, float] | None = None
-    best_l_ready: tuple[BankTurn, float, float] | None = None
-    best_r_shadow: tuple[BankTurn, float, float] | None = None
-    best_l_shadow: tuple[BankTurn, float, float] | None = None
-
-    for ck in self._neighbor_cell_keys(lat, lon):
-      cell_turns = self._load_cell_unlocked(ck)
-      for turn in cell_turns.values():
-        if turn.turn_uid in excl:
-          continue
-        if abs(wrap_deg(heading_deg - turn.in_heading_deg)) > max_hdg_err_deg:
-          continue
-        ego_e, ego_n = latlon_to_enu(lat, lon, turn.anchor_lat, turn.anchor_lon)
-        in_rad = math.radians(turn.in_heading_deg)
-        fwd_rel = ego_e * math.sin(in_rad) + ego_n * math.cos(in_rad)
-        lat_rel = ego_e * math.cos(in_rad) - ego_n * math.sin(in_rad)
-        dist_to_entry = -fwd_rel
-        if not (min_lookahead_m <= dist_to_entry <= max_lookahead_m):
-          continue
-        if abs(lat_rel) > max_lat_corridor_m:
-          continue
-        cand_tuple = (turn, dist_to_entry, lat_rel)
-        is_ready = (turn.trust_state == "ready")
-        if turn.side == 1:
-          if is_ready:
-            if best_r_ready is None or dist_to_entry < best_r_ready[1]:
-              best_r_ready = cand_tuple
-          elif best_r_shadow is None or dist_to_entry < best_r_shadow[1]:
-            best_r_shadow = cand_tuple
-        elif turn.side == -1:
-          if is_ready:
-            if best_l_ready is None or dist_to_entry < best_l_ready[1]:
-              best_l_ready = cand_tuple
-          elif best_l_shadow is None or dist_to_entry < best_l_shadow[1]:
-            best_l_shadow = cand_tuple
-
-    return (best_r_ready if best_r_ready is not None else best_r_shadow,
-            best_l_ready if best_l_ready is not None else best_l_shadow)
+    """Query 3x3 cells around ego (synchronous disk reload if needed; use query_upcoming_turns_cached in 100 Hz loops)."""
+    with self._lock:
+      self.sync_from_disk()
+      loaded_turns: list[BankTurn] = []
+      for ck in self._neighbor_cell_keys(lat, lon):
+        loaded_turns.extend(self._load_cell_unlocked(ck).values())
+    return self._select_upcoming_from_turns(
+      loaded_turns, lat, lon, heading_deg,
+      max_lookahead_m=max_lookahead_m,
+      min_lookahead_m=min_lookahead_m,
+      max_lat_corridor_m=max_lat_corridor_m,
+      max_hdg_err_deg=max_hdg_err_deg,
+      exclude_uids=exclude_uids,
+    )
 
   def import_recorded_route(self, route: Any) -> int:
     """Import all turns from a RecordedRoute into the Turn Bank."""
@@ -1664,7 +1769,7 @@ def _build_bank_turn_from_slice(
   hb = hour_bucket_from_ts(now_ts)
   ck = cell_key_for_latlon(anchor_lat, anchor_lon)
   side_tag = "r" if side == 1 else "l"
-  hdg_b = int(round((in_hdg_deg % 360.0) / 15.0)) * 15
+  hdg_b = (int(round((in_hdg_deg % 360.0) / 15.0)) * 15) % 360
   uid = f"tb_{ck}_{side_tag}_{hdg_b:03d}_{int(now_ts * 1000) % 1_000_000:06d}"
 
   exps: tuple[VisionExperience, ...] = ()
@@ -1741,10 +1846,58 @@ class PassiveTurnHarvester:
 
     self._events: list[HarvesterEvent] = []
     self._events_lock = threading.Lock()
+    self._sync_pending = False
+    self._prefetch_pending: set[str] = set()
     self._job_q: queue.Queue[Any] | None = None
     if self.async_io:
-      self._job_q = queue.Queue(maxsize=16)
+      self._job_q = queue.Queue(maxsize=32)
       threading.Thread(target=self._worker_loop, daemon=True, name="RouteReplayBankIO").start()
+
+  def request_sync(self) -> None:
+    """Coalesced background index.json sync (synchronous when async_io=False)."""
+    if not self.async_io:
+      self.store.sync_from_disk()
+      return
+    with self._events_lock:
+      if self._sync_pending:
+        return
+      self._sync_pending = True
+
+    def _job() -> None:
+      try:
+        self.store.sync_from_disk()
+      finally:
+        with self._events_lock:
+          self._sync_pending = False
+
+    self._submit(_job)
+
+  def request_prefetch(self, cell_keys: list[str]) -> None:
+    """Coalesced background cell prefetch (synchronous when async_io=False)."""
+    if not cell_keys:
+      return
+    if not self.async_io:
+      self.store.prefetch_cells(cell_keys)
+      return
+    with self._events_lock:
+      new_keys = [ck for ck in cell_keys if ck not in self._prefetch_pending]
+      if not new_keys:
+        return
+      self._prefetch_pending.update(new_keys)
+
+    def _job() -> None:
+      try:
+        self.store.prefetch_cells(new_keys)
+      finally:
+        with self._events_lock:
+          for ck in new_keys:
+            self._prefetch_pending.discard(ck)
+
+    self._submit(_job)
+
+  def request_import_route(self, route: Any) -> None:
+    """Import a saved RecordedRoute on the serialized bank I/O worker."""
+    self._submit(lambda: self.store.import_recorded_route(route))
 
   def _worker_loop(self) -> None:
     assert self._job_q is not None
@@ -1832,8 +1985,8 @@ class PassiveTurnHarvester:
     # Pure autonomous replay pass without override -> skip curve merge (DONE handles anchor/vision only)
     if had_replay and not had_override and interruption is None:
       return
-    # MADS-steered sweeping bend -> reject
-    if not had_override and interruption is None and lat_ratio > 0.50:
+    # MADS-steered sweeping bend -> reject (single-tick steering flicker without replay interruption cannot bypass!)
+    if interruption is None and lat_ratio > 0.50:
       return
 
     def _job() -> None:
@@ -2049,6 +2202,8 @@ class PassiveTurnHarvester:
         if self._exit_dist_m >= 8.0:
           self._flush_corner(t_now)
         else:
+          if self._interruption is not None:
+            self._handle_straight_abort_interruption(t_now)
           self._state = "IDLE"
           self._reset_corner()
         self._state = "IN_CORNER"

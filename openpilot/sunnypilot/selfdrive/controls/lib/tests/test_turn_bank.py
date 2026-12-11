@@ -921,6 +921,230 @@ class TestTurnBank(unittest.TestCase):
       assert slot_r[0].clean_passes >= 2
       assert slot_l[0].clean_passes == 1
 
+  def test_auto_mode_never_steers_opposite_to_blinker_or_during_hazards(self):
+    with tempfile.TemporaryDirectory() as tmp:
+      bank_dir = Path(tmp) / "turn_bank"
+      store = TurnBankStore(bank_dir=bank_dir)
+      # Save a ready 2-pass LEFT turn only (no right turn at this junction)
+      t_l1 = _make_bank_turn(self.REF_LAT, self.REF_LON, in_hdg_deg=0.0, side=-1, radius_m=12.0, ts=100.0)
+      t_l2 = _make_bank_turn(self.REF_LAT, self.REF_LON, in_hdg_deg=0.0, side=-1, radius_m=12.0, ts=200.0)
+      store.upsert_turn(t_l1)
+      store.upsert_turn(t_l2)
+
+      ctrl = RouteReplayController(
+        cfg=RouteReplayConfig(),
+        routes_dir=Path(tmp) / "routes",
+        state_path=Path(tmp) / "state.json",
+        bank_dir=bank_dir,
+        async_io=False,
+      )
+      ctrl.mode = "auto"
+      ctrl.source_mode = "bank"
+      ctrl.auto_learn = False
+
+      # 1. Right blinker active near entry -> MUST NOT steer left!
+      lat_en, lon_en = enu_to_latlon(0.0, -2.0, self.REF_LAT, self.REF_LON)
+      cmd_r = ctrl.step(RouteReplayObservation(
+        dt=0.01, mode="auto", lat_ready=True, v_ego=5.0,
+        yaw_rate_rad_s=0.0, current_curvature=0.0, steering_angle_deg=0.0,
+        left_blinker=False, right_blinker=True,
+        left_blindspot=False, right_blindspot=False,
+        driver_override=False, model_curvature=0.0, model_valid=True,
+        rear_lat=lat_en, rear_lon=lon_en, heading_deg=0.0,
+        hacc_m=0.4, gps_fused=True, pose_valid=True,
+      ))
+      assert not cmd_r.override_active, cmd_r
+      assert cmd_r.phase != RouteReplayPhase.TRACKING, cmd_r
+
+      # 2. Both blinkers (hazards) active near entry -> MUST NOT steer left!
+      cmd_haz = ctrl.step(RouteReplayObservation(
+        dt=0.01, mode="auto", lat_ready=True, v_ego=5.0,
+        yaw_rate_rad_s=0.0, current_curvature=0.0, steering_angle_deg=0.0,
+        left_blinker=True, right_blinker=True,
+        left_blindspot=False, right_blindspot=False,
+        driver_override=False, model_curvature=0.0, model_valid=True,
+        rear_lat=lat_en, rear_lon=lon_en, heading_deg=0.0,
+        hacc_m=0.4, gps_fused=True, pose_valid=True,
+      ))
+      assert not cmd_haz.override_active, cmd_haz
+      assert cmd_haz.phase != RouteReplayPhase.TRACKING, cmd_haz
+
+  def test_rollback_mid_approach_refreshes_active_turn_and_shadow_to_active_fails_closed(self):
+    with tempfile.TemporaryDirectory() as tmp:
+      bank_dir = Path(tmp) / "turn_bank"
+      store = TurnBankStore(bank_dir=bank_dir)
+      t1 = _make_bank_turn(self.REF_LAT, self.REF_LON, in_hdg_deg=0.0, side=1, radius_m=12.0, ts=100.0)
+      t2 = _make_bank_turn(self.REF_LAT, self.REF_LON, in_hdg_deg=0.0, side=1, radius_m=9.0, ts=200.0)
+      saved1, _ = store.upsert_turn(t1)
+      assert saved1 is not None
+      orig_peak_k = max(abs(k) for k in saved1.pts_kappa)
+      saved2, _ = store.upsert_turn(t2, weight_override=0.65, is_override=True)
+      assert saved2 is not None
+      upd_peak_k = max(abs(k) for k in saved2.pts_kappa)
+      assert upd_peak_k > orig_peak_k + 0.008
+
+      ctrl = RouteReplayController(
+        cfg=RouteReplayConfig(),
+        routes_dir=Path(tmp) / "routes",
+        state_path=Path(tmp) / "state.json",
+        bank_dir=bank_dir,
+        async_io=False,
+      )
+      ctrl.mode = "blinker"
+      ctrl.source_mode = "bank"
+      ctrl.auto_learn = False
+
+      lat_app, lon_app = enu_to_latlon(0.0, -18.0, self.REF_LAT, self.REF_LON)
+      obs_app = RouteReplayObservation(
+        dt=0.01, mode="blinker", lat_ready=True, v_ego=5.0,
+        yaw_rate_rad_s=0.0, current_curvature=0.0, steering_angle_deg=0.0,
+        left_blinker=False, right_blinker=True,
+        left_blindspot=False, right_blindspot=False,
+        driver_override=False, model_curvature=0.0, model_valid=True,
+        rear_lat=lat_app, rear_lon=lon_app, heading_deg=0.0,
+        hacc_m=0.4, gps_fused=True, pose_valid=True,
+      )
+      ctrl.step(obs_app)
+      assert ctrl._active_turn is not None
+      assert max(abs(k) for k in ctrl._active_turn.pts_kappa) > orig_peak_k + 0.008
+
+      # Simulate UI process performing rollback_last_update mid-approach
+      ui_store = TurnBankStore(bank_dir=bank_dir)
+      assert ui_store.rollback_last_update() is not None
+
+      # Next sync + step must refresh self._active_turn to the rolled-back geometry!
+      ctrl.sync_state_from_disk(now=100.0)
+      ctrl.step(obs_app)
+      assert ctrl._active_turn is not None
+      assert abs(max(abs(k) for k in ctrl._active_turn.pts_kappa) - orig_peak_k) < 1e-3
+
+      # Now downgrade turn to shadow_only, enter TRACKING in shadow, then flip mode -> blinker: must fail closed!
+      for _ in range(3):
+        ui_store.record_unresolved_override(saved1.turn_uid)
+      ctrl.mode = "shadow"
+      ctrl.sync_state_from_disk(now=102.0)
+      lat_en, lon_en = enu_to_latlon(0.0, -1.5, self.REF_LAT, self.REF_LON)
+      cmd_sh = ctrl.step(RouteReplayObservation(
+        dt=0.01, mode="shadow", lat_ready=True, v_ego=5.0,
+        yaw_rate_rad_s=0.0, current_curvature=0.0, steering_angle_deg=0.0,
+        left_blinker=False, right_blinker=True,
+        left_blindspot=False, right_blindspot=False,
+        driver_override=False, model_curvature=0.0, model_valid=True,
+        rear_lat=lat_en, rear_lon=lon_en, heading_deg=0.0,
+        hacc_m=0.4, gps_fused=True, pose_valid=True,
+      ))
+      assert cmd_sh.phase == RouteReplayPhase.TRACKING and not cmd_sh.override_active
+      ctrl._apply_state({"mode": "blinker", "source_mode": "bank", "auto_learn": False, "recording": False})
+      assert ctrl.phase != RouteReplayPhase.TRACKING
+
+  def test_interruption_post_exit_and_single_tick_mads_override_do_not_corrupt(self):
+    arc90 = 0.5 * math.pi * 12.0
+    # 1. Single-tick driver_override flicker during a 95% MADS-steered ramp must still be rejected!
+    with tempfile.TemporaryDirectory() as tmp:
+      store = TurnBankStore(bank_dir=Path(tmp) / "bank")
+      harv = PassiveTurnHarvester(store, async_io=False)
+      self._drive_harvester_segments(
+        harv,
+        [(35.0, 0.0), (arc90, 1.0 / 12.0), (22.0, 0.0)],
+        lat_active=True,
+      )
+      assert store.stats()["turns"] == 0
+      # Now inject a single driver_override tick mid-bend (no replay interruption context)
+      e, n, hdg, t_now, dt = 0.0, -35.0, 0.0, 100.0, 0.05
+      for seg_i, (seg_len, kap) in enumerate([(35.0, 0.0), (arc90, 1.0 / 12.0), (22.0, 0.0)]):
+        steps = max(1, int(round(seg_len / (5.0 * dt))))
+        for k in range(steps):
+          lat, lon = enu_to_latlon(e, n, self.REF_LAT, self.REF_LON)
+          flicker = (seg_i == 1 and k == 5)
+          harv.step(
+            dt=dt, rear_lat=lat, rear_lon=lon, heading_deg=math.degrees(hdg) % 360.0,
+            pose_valid=True, hacc_m=0.4, v_ego=5.0, yaw_rate_rad_s=5.0 * kap,
+            current_curvature=kap, lat_active=True, replay_actuating=False,
+            driver_override=flicker, lane_y0_m=0.0, left_edge_y5=-3.5, right_edge_y5=2.2,
+            left_edge_std=0.5, right_edge_std=0.5, vision_fp=_spatial_fp(e, n),
+            imu_yaw_rad=hdg, now=t_now,
+          )
+          mid = hdg + 0.5 * 5.0 * kap * dt
+          e += 5.0 * math.sin(mid) * dt
+          n += 5.0 * math.cos(mid) * dt
+          hdg = (hdg + 5.0 * kap * dt) % (2.0 * math.pi)
+          t_now += dt
+      assert store.stats()["turns"] == 0, "Single-tick steering flicker bypassed MADS rejection!"
+
+    # 2. Rapid S-curve (< 8 m tail) after interruption must NOT leak InterruptionContext to corner 2
+    with tempfile.TemporaryDirectory() as tmp:
+      store = TurnBankStore(bank_dir=Path(tmp) / "bank")
+      t0 = _make_bank_turn(self.REF_LAT, self.REF_LON, in_hdg_deg=0.0, side=1, radius_m=12.0, ts=100.0)
+      saved0, _ = store.upsert_turn(t0)
+      assert saved0 is not None
+      harv = PassiveTurnHarvester(store, async_io=False)
+      harv.mark_interrupted_turn(saved0.turn_uid, 1, saved0.out_heading_deg, 10.0, 50.0)
+      # Drive R turn -> 4 m straight (< 8 m) -> L turn -> 20 m straight
+      self._drive_harvester_segments(
+        harv,
+        [(35.0, 0.0), (arc90, 1.0 / 12.0), (4.0, 0.0), (arc90, -1.0 / 12.0), (20.0, 0.0)],
+        lat_active=False,
+      )
+      after0 = store.get_turn(saved0.turn_uid)
+      assert after0 is not None
+      assert after0.consecutive_overrides == 1, "Short S-curve interruption was not resolved cleanly!"
+
+  def test_async_io_thread_safety_and_cached_main_thread_reads(self):
+    import threading
+
+    with tempfile.TemporaryDirectory() as tmp:
+      bank_dir = Path(tmp) / "turn_bank"
+      store = TurnBankStore(bank_dir=bank_dir)
+      t0 = _make_bank_turn(self.REF_LAT, self.REF_LON, in_hdg_deg=0.0, side=1, radius_m=12.0, ts=100.0)
+      store.upsert_turn(t0)
+
+      # Verify cached_stats() and query_upcoming_turns_cached() exist and work without touching disk
+      st_cached = store.cached_stats()
+      assert st_cached["turns"] == 1 and st_cached["cells"] == 1
+
+      ctrl = RouteReplayController(
+        cfg=RouteReplayConfig(),
+        routes_dir=Path(tmp) / "routes",
+        state_path=Path(tmp) / "state.json",
+        bank_dir=bank_dir,
+        async_io=True,
+      )
+      ctrl.mode = "blinker"
+      ctrl.source_mode = "bank"
+      ctrl.auto_learn = True
+
+      errors: list[Exception] = []
+
+      def _writer():
+        try:
+          for i in range(25):
+            ti = _make_bank_turn(self.REF_LAT, self.REF_LON, in_hdg_deg=0.0, side=1, radius_m=11.0 + 0.05 * (i % 4), ts=200.0 + i)
+            ctrl.turn_bank.upsert_turn(ti, weight_override=0.65, is_override=(i % 3 == 0))
+            if i % 5 == 4:
+              ctrl.turn_bank.rollback_last_update()
+        except Exception as exc:
+          errors.append(exc)
+
+      writer = threading.Thread(target=_writer)
+      writer.start()
+      lat_app, lon_app = enu_to_latlon(0.0, -18.0, self.REF_LAT, self.REF_LON)
+      for step_i in range(200):
+        try:
+          ctrl.step(RouteReplayObservation(
+            dt=0.01, mode="blinker", lat_ready=True, v_ego=5.0,
+            yaw_rate_rad_s=0.0, current_curvature=0.0, steering_angle_deg=0.0,
+            left_blinker=False, right_blinker=(step_i % 2 == 0),
+            left_blindspot=False, right_blindspot=False,
+            driver_override=False, model_curvature=0.0, model_valid=True,
+            rear_lat=lat_app, rear_lon=lon_app, heading_deg=0.0,
+            hacc_m=0.4, gps_fused=True, pose_valid=True,
+          ))
+        except Exception as exc:
+          errors.append(exc)
+          break
+      writer.join(timeout=5.0)
+      assert not errors, f"Thread-safety failure under async_io=True: {errors}"
+
 
 if __name__ == "__main__":
   unittest.main()

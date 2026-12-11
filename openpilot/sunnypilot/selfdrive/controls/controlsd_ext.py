@@ -114,6 +114,7 @@ class ControlsExt(ModelStateBase):
     self._prev_route_replay_phase = RouteReplayPhase.OFF
     self._route_replay_hud_last_t = -math.inf
     self._route_replay_hud_was_active = False
+    self._route_replay_hud_last_toast = ""
     self._route_replay_desire_last_t = -math.inf
     self._route_replay_last_desire = custom.ModelDataV2SP.TurnDirection.none
     self._route_replay_last_suppress = False
@@ -504,10 +505,12 @@ class ControlsExt(ModelStateBase):
     if not active and not self._route_replay_hud_was_active:
       return
     phase_changed = cmd.phase != self._prev_route_replay_phase
-    if not phase_changed and not cmd.toast and (now - self._route_replay_hud_last_t) < 0.10:
+    toast_changed = cmd.toast != self._route_replay_hud_last_toast
+    if not phase_changed and not toast_changed and (now - self._route_replay_hud_last_t) < 0.10:
       return
     self._route_replay_hud_last_t = now
     self._route_replay_hud_was_active = active
+    self._route_replay_hud_last_toast = cmd.toast
     payload = {
       "t": round(now, 3),
       "phase": cmd.phase.name,
