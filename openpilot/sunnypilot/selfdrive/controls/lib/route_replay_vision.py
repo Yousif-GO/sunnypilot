@@ -316,6 +316,10 @@ class VisionFingerprintPublisher:
       return self._enabled
     self._last_state_poll_t = now
     try:
+      if not self.state_path.exists():
+        self._last_state_sig = None
+        self._enabled = True  # auto_learn defaults True on fresh device
+        return self._enabled
       st_stat = self.state_path.stat()
       sig = (st_stat.st_mtime_ns, st_stat.st_ino, st_stat.st_size)
       if sig != self._last_state_sig:
@@ -323,7 +327,8 @@ class VisionFingerprintPublisher:
         raw = json.loads(self.state_path.read_text(encoding="utf-8"))
         rec = bool(raw.get("recording", False))
         mode = str(raw.get("mode", "off")).strip()
-        self._enabled = bool(rec or mode != "off")
+        auto_learn = bool(raw.get("auto_learn", True))
+        self._enabled = bool(rec or mode != "off" or auto_learn)
     except Exception:
       self._last_state_sig = None
       self._enabled = False

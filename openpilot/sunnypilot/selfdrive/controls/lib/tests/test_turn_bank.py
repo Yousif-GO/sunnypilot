@@ -14,13 +14,16 @@ from openpilot.sunnypilot.selfdrive.controls.lib.map_road_graph import (
 )
 from openpilot.sunnypilot.selfdrive.controls.lib.route_replay import (
   build_recorded_route,
+  save_replay_state,
   save_route_atomic,
 )
 from openpilot.sunnypilot.selfdrive.controls.lib.route_replay_vision import (
+  VisionFingerprintPublisher,
   compress_vision_hidden_state,
 )
 from openpilot.sunnypilot.selfdrive.controls.lib.turn_bank import (
   BankTurn,
+  PassiveTurnHarvester,
   TurnBankStore,
   cell_key_for_latlon,
   hour_bucket_from_ts,
@@ -267,6 +270,196 @@ class TestTurnBank(unittest.TestCase):
       slot_r, slot_l = store.query_upcoming_turns(ego_lat, ego_lon, 0.0)
       assert slot_r is not None and slot_l is None
       assert slot_r[0].trust_state == "ready"
+
+  def _drive_harvester_segments(
+    self,
+    harvester: PassiveTurnHarvester,
+    segs: list[tuple[float, float]],
+    *,
+    in_hdg_deg: float = 0.0,
+    v_ms: float = 5.0,
+    lat_active: bool = False,
+    replay_actuating: bool = False,
+    driver_override: bool = False,
+    interrupt_at_seg: tuple[int, str, int, float] | None = None,
+    reverse_in_seg: int | None = None,
+    hacc_m: float = 0.4,
+  ) -> None:
+    dt = 0.02
+    in_rad = math.radians(in_hdg_deg)
+    e = -35.0 * math.sin(in_rad)
+    n = -35.0 * math.cos(in_rad)
+    hdg = in_rad
+    t_now = 100.0
+    interrupted_done = False
+    for seg_i, (length_m, kap) in enumerate(segs):
+      v_seg = -1.0 if reverse_in_seg == seg_i else v_ms
+      steps = max(2, int(round(length_m / max(abs(v_seg) * dt, 1e-3))))
+      for step_i in range(steps):
+        if interrupt_at_seg is not None and not interrupted_done and seg_i == interrupt_at_seg[0] and step_i == steps // 4:
+          _, uid, side_i, out_h = interrupt_at_seg
+          harvester.mark_interrupted_turn(uid, side_i, out_h, override_s=4.0, now=t_now)
+          interrupted_done = True
+        lat, lon = enu_to_latlon(e, n, self.REF_LAT, self.REF_LON)
+        harvester.step(
+          dt=dt,
+          rear_lat=lat,
+          rear_lon=lon,
+          heading_deg=math.degrees(hdg) % 360.0,
+          pose_valid=True,
+          hacc_m=hacc_m,
+          v_ego=v_seg,
+          yaw_rate_rad_s=v_seg * kap,
+          current_curvature=kap,
+          lat_active=lat_active and not interrupted_done,
+          replay_actuating=replay_actuating and not interrupted_done,
+          driver_override=driver_override or interrupted_done,
+          lane_y0_m=0.0,
+          left_edge_y5=-3.5,
+          right_edge_y5=2.2,
+          left_edge_std=0.5,
+          right_edge_std=0.5,
+          vision_fp=_spatial_fp(e, n),
+          imu_yaw_rad=hdg,
+          now=t_now,
+        )
+        mid = hdg + 0.5 * v_seg * kap * dt
+        e += v_seg * math.sin(mid) * dt
+        n += v_seg * math.cos(mid) * dt
+        hdg = (hdg + v_seg * kap * dt) % (2.0 * math.pi)
+        t_now += dt
+
+  def test_harvester_captures_clean_manual_turns_and_rejects_mads_uturn_reverse(self):
+    arc90 = 0.5 * math.pi * 12.0
+    # 1. Clean manual 90 deg right turn -> saved
+    with tempfile.TemporaryDirectory() as tmp:
+      store = TurnBankStore(bank_dir=Path(tmp) / "bank")
+      harv = PassiveTurnHarvester(store, async_io=False)
+      self._drive_harvester_segments(harv, [(35.0, 0.0), (arc90, 1.0 / 12.0), (22.0, 0.0)], lat_active=False)
+      assert store.stats()["turns"] == 1
+      ev = harv.pop_recent_event()
+      assert ev is not None and ev.kind == "saved_new" and ev.side == 1
+
+    # 2. MADS-steered sweeping bend (lat_active=True throughout) -> rejected
+    with tempfile.TemporaryDirectory() as tmp:
+      store = TurnBankStore(bank_dir=Path(tmp) / "bank")
+      harv = PassiveTurnHarvester(store, async_io=False)
+      self._drive_harvester_segments(harv, [(35.0, 0.0), (arc90, 1.0 / 12.0), (22.0, 0.0)], lat_active=True)
+      assert store.stats()["turns"] == 0
+
+    # 3. U-turn (> 155 deg) -> rejected
+    with tempfile.TemporaryDirectory() as tmp:
+      store = TurnBankStore(bank_dir=Path(tmp) / "bank")
+      harv = PassiveTurnHarvester(store, async_io=False)
+      self._drive_harvester_segments(harv, [(35.0, 0.0), (math.pi * 8.0, -1.0 / 8.0), (22.0, 0.0)], lat_active=False)
+      assert store.stats()["turns"] == 0
+
+    # 4. Shallow bend (< 35 deg) -> rejected
+    with tempfile.TemporaryDirectory() as tmp:
+      store = TurnBankStore(bank_dir=Path(tmp) / "bank")
+      harv = PassiveTurnHarvester(store, async_io=False)
+      self._drive_harvester_segments(harv, [(35.0, 0.0), (math.radians(22.0) * 15.0, 1.0 / 15.0), (22.0, 0.0)], lat_active=False)
+      assert store.stats()["turns"] == 0
+
+    # 5. Reverse gear inside window -> rejected
+    with tempfile.TemporaryDirectory() as tmp:
+      store = TurnBankStore(bank_dir=Path(tmp) / "bank")
+      harv = PassiveTurnHarvester(store, async_io=False)
+      self._drive_harvester_segments(harv, [(25.0, 0.0), (3.0, 0.0), (15.0, 0.0), (arc90, 1.0 / 12.0), (22.0, 0.0)], reverse_in_seg=1)
+      assert store.stats()["turns"] == 0
+
+  def test_harvester_shadow_harvests_while_autonomous_replay_skips_curve_merge(self):
+    arc90 = 0.5 * math.pi * 12.0
+    # Autonomous replay_actuating=True without override -> skipped by harvester (no curve collapse)
+    with tempfile.TemporaryDirectory() as tmp:
+      store = TurnBankStore(bank_dir=Path(tmp) / "bank")
+      harv = PassiveTurnHarvester(store, async_io=False)
+      self._drive_harvester_segments(harv, [(35.0, 0.0), (arc90, 1.0 / 12.0), (22.0, 0.0)], lat_active=False, replay_actuating=True)
+      assert store.stats()["turns"] == 0
+
+    # Shadow mode (replay_actuating=False, human steering) -> harvested in full
+    with tempfile.TemporaryDirectory() as tmp:
+      store = TurnBankStore(bank_dir=Path(tmp) / "bank")
+      harv = PassiveTurnHarvester(store, async_io=False)
+      self._drive_harvester_segments(harv, [(35.0, 0.0), (arc90, 1.0 / 12.0), (22.0, 0.0)], lat_active=False, replay_actuating=False)
+      assert store.stats()["turns"] == 1
+
+  def test_harvester_interruption_cases_replace_abort_and_different_turn(self):
+    with tempfile.TemporaryDirectory() as tmp:
+      store = TurnBankStore(bank_dir=Path(tmp) / "bank")
+      t0 = _make_bank_turn(self.REF_LAT, self.REF_LON, in_hdg_deg=0.0, side=1, radius_m=12.5, ts=100.0)
+      saved0, _ = store.upsert_turn(t0)
+      assert saved0 is not None
+      orig_k = max(saved0.pts_kappa)
+
+      # Case 1: Driver overrides mid-turn and steers tighter right corner (R=9.5 m) -> updates w=0.65 + backup
+      harv1 = PassiveTurnHarvester(store, async_io=False)
+      self._drive_harvester_segments(
+        harv1,
+        [(35.0, 0.0), (0.5 * math.pi * 9.5, 1.0 / 9.5), (22.0, 0.0)],
+        replay_actuating=True,
+        interrupt_at_seg=(1, saved0.turn_uid, 1, saved0.out_heading_deg),
+      )
+      after1 = store.get_turn(saved0.turn_uid)
+      assert after1 is not None and after1.override_updates == 1 and after1.prev_backup is not None
+      assert max(after1.pts_kappa) > orig_k + 0.008
+      ev1 = harv1.pop_recent_event()
+      assert ev1 is not None and ev1.kind == "updated_override"
+
+      # Case 2: Driver interrupts and drives straight through -> does NOT alter curve, increments consecutive_overrides
+      harv2 = PassiveTurnHarvester(store, async_io=False)
+      self._drive_harvester_segments(
+        harv2,
+        [(35.0, 0.0), (25.0, 0.0), (20.0, 0.0)],
+        replay_actuating=True,
+        interrupt_at_seg=(1, saved0.turn_uid, 1, saved0.out_heading_deg),
+      )
+      after2 = store.get_turn(saved0.turn_uid)
+      assert after2 is not None and after2.consecutive_overrides == 1
+      assert abs(max(after2.pts_kappa) - max(after1.pts_kappa)) < 1e-4
+
+      # Case 3: Driver interrupts Right turn and instead turns Left -> Right untouched (+1 override), new Left saved
+      harv3 = PassiveTurnHarvester(store, async_io=False)
+      self._drive_harvester_segments(
+        harv3,
+        [(35.0, 0.0), (0.5 * math.pi * 11.0, -1.0 / 11.0), (22.0, 0.0)],
+        replay_actuating=True,
+        interrupt_at_seg=(1, saved0.turn_uid, 1, saved0.out_heading_deg),
+      )
+      assert store.stats()["turns"] == 2
+      after3 = store.get_turn(saved0.turn_uid)
+      assert after3 is not None and after3.consecutive_overrides == 2
+
+  def test_harvester_rapid_s_curve_flushes_cleanly(self):
+    # Right 90 deg turn followed 10 m later by a Left 90 deg turn -> BOTH captured cleanly!
+    with tempfile.TemporaryDirectory() as tmp:
+      store = TurnBankStore(bank_dir=Path(tmp) / "bank")
+      harv = PassiveTurnHarvester(store, async_io=False)
+      arc = 0.5 * math.pi * 11.0
+      self._drive_harvester_segments(
+        harv,
+        [(35.0, 0.0), (arc, 1.0 / 11.0), (10.5, 0.0), (arc, -1.0 / 11.0), (22.0, 0.0)],
+        lat_active=False,
+      )
+      assert store.stats()["turns"] == 2
+
+  def test_vision_fp_publisher_enabled_when_auto_learn_true_or_missing_state(self):
+    with tempfile.TemporaryDirectory() as tmp:
+      fp_path = Path(tmp) / "fp.json"
+      st_path = Path(tmp) / "state.json"
+      vec = np.sin(np.arange(128, dtype=np.float32) * 0.25)
+
+      # Fresh Comma Four (no state.json yet) -> auto_learn defaults True -> publishes
+      pub = VisionFingerprintPublisher(fp_path=fp_path, state_path=st_path, period_s=0.05, state_poll_s=0.0)
+      assert pub.maybe_publish(vec, now=1.0) is True
+
+      # Explicit mode=off + recording=False + auto_learn=True -> still publishes
+      save_replay_state({"mode": "off", "recording": False, "auto_learn": True}, st_path)
+      assert pub.maybe_publish(vec, now=1.2) is True
+
+      # Explicit mode=off + recording=False + auto_learn=False -> disabled
+      save_replay_state({"mode": "off", "recording": False, "auto_learn": False}, st_path)
+      assert pub.maybe_publish(vec, now=1.4) is False
 
 
 if __name__ == "__main__":

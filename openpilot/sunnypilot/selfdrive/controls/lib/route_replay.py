@@ -54,10 +54,13 @@ ROUTE_REPLAY_HUD_PATH = Path("/dev/shm/route_replay_hud.json")
 ROUTE_REPLAY_DESIRE_PATH = Path("/dev/shm/route_replay_desire.json")
 
 REPLAY_MODES = ("off", "shadow", "blinker", "auto")
+REPLAY_SOURCE_MODES = ("bank", "route")
 REPLAY_NAME_PRESETS = ("home -> work", "work -> home", "commute 1", "commute 2", "test loop")
 
 DEFAULT_STATE: dict[str, Any] = {
   "mode": "off",
+  "source_mode": "bank",
+  "auto_learn": True,
   "recording": False,
   "recording_name": "home -> work",
   "selected_route_id": "",
@@ -158,6 +161,9 @@ def load_replay_state(state_path: Path = DEFAULT_STATE_PATH) -> dict[str, Any]:
       if isinstance(raw, dict):
         mode = str(raw.get("mode", "off")).strip().lower()
         out["mode"] = mode if mode in REPLAY_MODES else "off"
+        src = str(raw.get("source_mode", "bank")).strip().lower()
+        out["source_mode"] = src if src in REPLAY_SOURCE_MODES else "bank"
+        out["auto_learn"] = bool(raw.get("auto_learn", True))
         out["recording"] = bool(raw.get("recording", False))
         name = str(raw.get("recording_name", "home -> work")).strip()
         out["recording_name"] = name or "home -> work"
@@ -173,6 +179,9 @@ def save_replay_state(state: dict[str, Any], state_path: Path = DEFAULT_STATE_PA
   clean = dict(DEFAULT_STATE)
   mode = str(state.get("mode", "off")).strip().lower()
   clean["mode"] = mode if mode in REPLAY_MODES else "off"
+  src = str(state.get("source_mode", "bank")).strip().lower()
+  clean["source_mode"] = src if src in REPLAY_SOURCE_MODES else "bank"
+  clean["auto_learn"] = bool(state.get("auto_learn", True))
   clean["recording"] = bool(state.get("recording", False))
   clean["recording_name"] = str(state.get("recording_name", "home -> work")).strip() or "home -> work"
   clean["selected_route_id"] = str(state.get("selected_route_id", "")).strip()

@@ -17,6 +17,9 @@ import json
 import math
 import os
 from pathlib import Path
+import queue
+import threading
+import time
 from typing import Any
 
 from openpilot.sunnypilot.selfdrive.controls.lib.map_road_graph import (
@@ -1430,3 +1433,630 @@ class TurnBankStore:
       if route is not None:
         total += self.import_recorded_route(route)
     return total
+
+
+def _median_or_none_local(vals: list[float | None]) -> float | None:
+  clean = sorted(float(v) for v in vals if v is not None and math.isfinite(v))
+  if not clean:
+    return None
+  return clean[len(clean) // 2]
+
+
+@dataclass(frozen=True)
+class InterruptionContext:
+  turn_uid: str
+  side: int
+  out_heading_deg: float
+  override_s: float
+  start_s_cum: float
+  ts: float
+
+
+@dataclass(frozen=True)
+class HarvesterEvent:
+  kind: str          # "saved_new" | "updated_manual" | "updated_override" | "downgraded_shadow" | "recovered_ready"
+  side: int          # +1 RIGHT, -1 LEFT
+  turn_uid: str
+  ts: float
+
+
+def _build_bank_turn_from_slice(
+  samples: list[dict[str, Any]],
+  *,
+  s_entry_hint: float,
+  s_exit_hint: float,
+  ts: float | None = None,
+) -> tuple[BankTurn | None, float]:
+  """Build a Part 0.5 closed BankTurn directly from a ring-buffer sample slice."""
+  if len(samples) < 16:
+    return None, 99.0
+
+  # Reject reverse gear anywhere in [s_entry - 20 m, s_exit + 10 m]
+  for s in samples:
+    sc = float(s.get("s_cum", 0.0))
+    if (s_entry_hint - 20.0) <= sc <= (s_exit_hint + 10.0) and float(s.get("v_ego", 0.0)) < -0.2:
+      return None, 99.0
+
+  haccs = sorted(float(s["hacc_m"]) for s in samples if math.isfinite(float(s.get("hacc_m", 99.0))))
+  if not haccs:
+    return None, 99.0
+  med_hacc = haccs[len(haccs) // 2]
+  if med_hacc > 4.5:
+    return None, med_hacc
+
+  origin_lat = float(samples[0]["lat"])
+  origin_lon = float(samples[0]["lon"])
+  raw_xy: list[tuple[float, float]] = []
+  raw_v: list[float] = []
+  s_filt: list[float] = [0.0]
+  for k, s in enumerate(samples):
+    pe, pn = latlon_to_enu(float(s["lat"]), float(s["lon"]), origin_lat, origin_lon)
+    raw_xy.append((pe, pn))
+    raw_v.append(max(0.0, float(s.get("v_ego", 5.0))))
+    if k > 0:
+      s_filt.append(s_filt[-1] + math.hypot(pe - raw_xy[k - 1][0], pn - raw_xy[k - 1][1]))
+
+  xy_1m, v_1m, s_1m = _resample_enu(raw_xy, raw_v, step_m=1.0)
+  if len(xy_1m) < 20 or s_1m[-1] < 25.0:
+    return None, med_hacc
+  xy_1m = _smooth_enu(xy_1m, passes=3)
+  th_1m, kappa_1m = _headings_and_kappa(xy_1m, s_1m, span=2)
+  hdg_1m = [math.degrees(th) % 360.0 for th in th_1m]
+
+  # Map hint arc positions into s_1m
+  s_base = float(samples[0].get("s_cum", 0.0))
+  est_en = max(0.0, s_entry_hint - s_base)
+  est_ex = max(est_en + 3.0, s_exit_hint - s_base)
+
+  n_1m = len(xy_1m)
+  # Locate dominant curvature segment nearest to [est_en, est_ex]
+  best_seg: tuple[int, int, int] | None = None
+  best_overlap = -1.0
+  i = 0
+  while i < n_1m:
+    if abs(kappa_1m[i]) >= 0.025:
+      sign = 1 if kappa_1m[i] > 0 else -1
+      j = i
+      while j + 1 < n_1m and abs(kappa_1m[j + 1]) >= 0.010 and (kappa_1m[j + 1] * sign) >= 0:
+        j += 1
+      ls = i
+      while ls - 1 >= 0 and abs(kappa_1m[ls - 1]) >= 0.022 and (kappa_1m[ls - 1] * sign) >= 0:
+        ls -= 1
+      ov = min(s_1m[j], est_ex + 6.0) - max(s_1m[ls], est_en - 6.0)
+      if ov > best_overlap:
+        best_overlap = ov
+        best_seg = (ls, j, sign)
+      i = j + 1
+    else:
+      i += 1
+
+  if best_seg is None:
+    return None, med_hacc
+
+  ls, rs, _ = best_seg
+  s_entry = s_1m[ls]
+  s_exit = s_1m[rs]
+  arc_len = s_exit - s_entry
+  if arc_len < 5.0 or arc_len > 90.0 or s_entry < 14.0 or (s_1m[-1] - s_exit) < 5.0:
+    return None, med_hacc
+
+  h_lo = max(0, ls - 2)
+  h_hi = min(n_1m - 1, rs + 2)
+  delta_deg = sum(wrap_deg(hdg_1m[k + 1] - hdg_1m[k]) for k in range(h_lo, h_hi))
+  if abs(delta_deg) < 35.0 or abs(delta_deg) > 155.0:
+    return None, med_hacc
+
+  side = 1 if delta_deg > 0 else -1
+  desire = "turnRight" if side == 1 else "turnLeft"
+
+  in_b = max(1, ls - 2) if ls >= 3 else min(n_1m - 1, ls + 1)
+  in_a = in_b
+  while in_a > max(0, ls - 14) and abs(kappa_1m[in_a - 1]) < 0.020:
+    in_a -= 1
+  if in_b - in_a < 2:
+    in_a = max(0, in_b - 4)
+  in_hdg_rad = bearing_rad_enu(xy_1m[in_b][0] - xy_1m[in_a][0], xy_1m[in_b][1] - xy_1m[in_a][1])
+  in_hdg_deg = math.degrees(in_hdg_rad) % 360.0
+
+  if rs + 8 < n_1m:
+    out_a = rs + 5
+  elif rs + 3 < n_1m:
+    out_a = min(n_1m - 2, rs + 2)
+  else:
+    out_a = rs
+  out_b = min(n_1m - 1, rs + 15)
+  out_hdg_rad = bearing_rad_enu(xy_1m[out_b][0] - xy_1m[out_a][0], xy_1m[out_b][1] - xy_1m[out_a][1])
+  out_hdg_deg = math.degrees(out_hdg_rad) % 360.0
+
+  ax0, ay0 = xy_1m[ls]
+  ex0, ey0 = xy_1m[rs]
+  anchor_lat, anchor_lon = enu_to_latlon(ax0, ay0, origin_lat, origin_lon)
+
+  s_win_start = max(0.0, s_entry - 28.0)
+  s_win_end = min(s_1m[-1], s_exit + 18.0)
+
+  lane_vals: list[float | None] = []
+  edge_vals: list[float | None] = []
+  for k, sf in enumerate(s_filt):
+    if (s_entry - 24.0) <= sf <= (s_entry - 6.0):
+      ly = samples[k].get("lane_y0_m")
+      if ly is not None and math.isfinite(float(ly)) and abs(float(ly)) <= 1.2:
+        lane_vals.append(float(ly))
+      if sf <= (s_entry - 8.0):
+        ey = samples[k].get("right_edge_y5" if side == 1 else "left_edge_y5")
+        estd = samples[k].get("right_edge_std" if side == 1 else "left_edge_std")
+        if ey is not None and estd is not None and math.isfinite(float(ey)) and math.isfinite(float(estd)) and float(estd) < 1.5:
+          edge_vals.append(float(ey))
+  app_lane_y0 = _median_or_none_local(lane_vals)
+  app_edge_y5 = _median_or_none_local(edge_vals)
+
+  vis_s_list: list[float] = []
+  vis_fps_list: list[tuple[int, ...]] = []
+  for target_m in range(-24, -1):
+    best_k = -1
+    best_dt = 0.65
+    for k, sf in enumerate(s_filt):
+      s_rel = sf - s_entry
+      if abs(s_rel - target_m) < best_dt and samples[k].get("vis_fp") is not None:
+        best_dt = abs(s_rel - target_m)
+        best_k = k
+    if best_k >= 0:
+      vis_s_list.append(round(s_filt[best_k] - s_entry, 2))
+      vis_fps_list.append(tuple(int(v) for v in samples[best_k]["vis_fp"]))
+
+  edge_s_list: list[float] = []
+  edge_d_list: list[float] = []
+  e_key = "edge_open_r" if side == 1 else "edge_open_l"
+  estd_key = "right_edge_std" if side == 1 else "left_edge_std"
+  for target_m in range(-16, 2):
+    best_k = -1
+    best_dt = 0.65
+    for k, sf in enumerate(s_filt):
+      s_rel = sf - s_entry
+      ev = samples[k].get(e_key)
+      estd = samples[k].get(estd_key, 99.0)
+      if abs(s_rel - target_m) < best_dt and ev is not None and estd is not None and float(estd) <= 1.8:
+        best_dt = abs(s_rel - target_m)
+        best_k = k
+    if best_k >= 0:
+      edge_s_list.append(round(s_filt[best_k] - s_entry, 2))
+      edge_d_list.append(round(float(samples[best_k][e_key]), 3))
+
+  idx_lo = max(0, next((k for k, sf in enumerate(s_filt) if sf >= s_win_start), 0))
+  idx_hi = min(len(samples) - 1, next((k for k in range(len(s_filt) - 1, -1, -1) if s_filt[k] <= s_win_end), len(samples) - 1))
+  idx_en = min(idx_hi, max(idx_lo, min(range(idx_lo, idx_hi + 1), key=lambda k: abs(s_filt[k] - s_entry))))
+  idx_ex = min(idx_hi, max(idx_en, min(range(idx_en, idx_hi + 1), key=lambda k: abs(s_filt[k] - s_exit))))
+
+  turn_pts_anchor: list[tuple[float, float]] = []
+  turn_vs: list[float] = []
+  if (idx_hi - idx_lo) >= 6 and (idx_ex - idx_en) >= 2:
+    odom_seg = [(float(samples[k]["odom_e"]), float(samples[k]["odom_n"])) for k in range(idx_lo, idx_hi + 1)]
+    aligned_global = _close_se2_curve(
+      odom_seg,
+      gps_anchor_xy=(ax0, ay0),
+      gps_in_hdg_rad=in_hdg_rad,
+      gps_exit_xy=(ex0, ey0),
+      entry_idx=idx_en - idx_lo,
+      exit_idx=idx_ex - idx_lo,
+      gps_out_hdg_rad=out_hdg_rad,
+    )
+    turn_pts_anchor = [(e - ax0, n - ay0) for e, n in aligned_global]
+    turn_vs = [max(0.0, float(samples[k].get("v_ego", 5.0))) for k in range(idx_lo, idx_hi + 1)]
+  else:
+    k_lo = max(0, int(round(s_win_start)))
+    k_hi = min(n_1m - 1, int(round(s_win_end)))
+    turn_pts_anchor = [(xy_1m[k][0] - ax0, xy_1m[k][1] - ay0) for k in range(k_lo, k_hi + 1)]
+    turn_vs = [v_1m[k] for k in range(k_lo, k_hi + 1)]
+
+  t_xy, t_v, t_s = _resample_enu(turn_pts_anchor, turn_vs, step_m=0.25)
+  if len(t_xy) < 12:
+    return None, med_hacc
+  t_xy = _smooth_enu(t_xy, passes=4)
+  t_th, t_k = _headings_and_kappa(t_xy, t_s, span=4)
+
+  en_i = min(range(len(t_xy)), key=lambda idx_: math.hypot(t_xy[idx_][0], t_xy[idx_][1]))
+  ex_dx, ex_dy = ex0 - ax0, ey0 - ay0
+  ex_i = min(range(en_i, len(t_xy)), key=lambda idx_: math.hypot(t_xy[idx_][0] - ex_dx, t_xy[idx_][1] - ex_dy))
+  s_entry_local = t_s[en_i]
+  s_exit_local = max(s_entry_local + 3.0, t_s[ex_i])
+
+  now_ts = _now_wall_ts() if ts is None else float(ts)
+  hb = hour_bucket_from_ts(now_ts)
+  ck = cell_key_for_latlon(anchor_lat, anchor_lon)
+  side_tag = "r" if side == 1 else "l"
+  hdg_b = int(round((in_hdg_deg % 360.0) / 15.0)) * 15
+  uid = f"tb_{ck}_{side_tag}_{hdg_b:03d}_{int(now_ts * 1000) % 1_000_000:06d}"
+
+  exps: tuple[VisionExperience, ...] = ()
+  if vis_s_list and vis_fps_list:
+    exps = (VisionExperience(ts=now_ts, hour_bucket=hb, vis_s=tuple(vis_s_list), vis_fps=tuple(vis_fps_list)),)
+
+  return BankTurn(
+    turn_uid=uid,
+    cell_key=ck,
+    side=side,
+    desire=desire,
+    anchor_lat=anchor_lat,
+    anchor_lon=anchor_lon,
+    in_heading_deg=in_hdg_deg,
+    out_heading_deg=out_hdg_deg,
+    delta_heading_deg=delta_deg,
+    s_entry_local=s_entry_local,
+    s_exit_local=s_exit_local,
+    pts_e=tuple(p[0] for p in t_xy),
+    pts_n=tuple(p[1] for p in t_xy),
+    pts_s=tuple(t_s),
+    pts_theta_rad=tuple(t_th),
+    pts_kappa=tuple(t_k),
+    pts_v_ms=tuple(t_v),
+    approach_lane_y0_m=app_lane_y0,
+    approach_edge_side_y5_m=app_edge_y5,
+    approach_edge_s=tuple(edge_s_list),
+    approach_edge_delta=tuple(edge_d_list),
+    vis_experiences=exps,
+    clean_passes=1,
+    manual_passes=1,
+    override_updates=0,
+    consecutive_overrides=0,
+    trust_state="ready",
+    created_ts=now_ts,
+    last_updated_ts=now_ts,
+    last_driven_ts=now_ts,
+    prev_backup=None,
+  ), med_hacc
+
+
+class PassiveTurnHarvester:
+  """Always-on 100 Hz RAM ring buffer that captures clean human & post-override turns."""
+
+  def __init__(self, store: TurnBankStore, *, async_io: bool = True) -> None:
+    self.store = store
+    self.async_io = bool(async_io)
+    self._samples: list[dict[str, Any]] = []
+    self._origin_lat = 0.0
+    self._origin_lon = 0.0
+    self._has_origin = False
+    self._last_stored_xy: tuple[float, float] | None = None
+    self._odom_e = 0.0
+    self._odom_n = 0.0
+    self._odom_hdg_rad = 0.0
+    self._imu_ref_hdg = 0.0
+    self._prev_imu_yaw_rad: float | None = None
+    self._imu_yaw_reject_ticks = 0
+    self._s_cum = 0.0
+
+    # Corner detection state: "IDLE" | "IN_CORNER" | "EXITING"
+    self._state = "IDLE"
+    self._corner_start_s = 0.0
+    self._corner_exit_s = 0.0
+    self._corner_sign = 0
+    self._yaw_accum_deg = 0.0
+    self._arc_ticks = 0
+    self._arc_lat_active_ticks = 0
+    self._arc_had_replay_actuating = False
+    self._arc_had_override = False
+    self._exit_dist_m = 0.0
+    self._exit_stop_s = 0.0
+    self._interruption: InterruptionContext | None = None
+
+    self._events: list[HarvesterEvent] = []
+    self._events_lock = threading.Lock()
+    self._job_q: queue.Queue[Any] | None = None
+    if self.async_io:
+      self._job_q = queue.Queue(maxsize=16)
+      threading.Thread(target=self._worker_loop, daemon=True, name="RouteReplayBankIO").start()
+
+  def _worker_loop(self) -> None:
+    assert self._job_q is not None
+    while True:
+      job = self._job_q.get()
+      try:
+        job()
+      except Exception:
+        pass
+      finally:
+        self._job_q.task_done()
+
+  def _submit(self, fn: Any) -> None:
+    if self.async_io and self._job_q is not None:
+      try:
+        self._job_q.put_nowait(fn)
+      except queue.Full:
+        pass
+    else:
+      fn()
+
+  def _emit_event(self, ev: HarvesterEvent) -> None:
+    with self._events_lock:
+      self._events.append(ev)
+      if len(self._events) > 16:
+        self._events.pop(0)
+
+  def pop_recent_event(self) -> HarvesterEvent | None:
+    with self._events_lock:
+      return self._events.pop(0) if self._events else None
+
+  def reset(self) -> None:
+    self._samples.clear()
+    self._has_origin = False
+    self._last_stored_xy = None
+    self._odom_e = 0.0
+    self._odom_n = 0.0
+    self._odom_hdg_rad = 0.0
+    self._imu_ref_hdg = 0.0
+    self._prev_imu_yaw_rad = None
+    self._imu_yaw_reject_ticks = 0
+    self._s_cum = 0.0
+    self._state = "IDLE"
+    self._interruption = None
+    self._reset_corner()
+
+  def _reset_corner(self) -> None:
+    self._corner_start_s = 0.0
+    self._corner_exit_s = 0.0
+    self._corner_sign = 0
+    self._yaw_accum_deg = 0.0
+    self._arc_ticks = 0
+    self._arc_lat_active_ticks = 0
+    self._arc_had_replay_actuating = False
+    self._arc_had_override = False
+    self._exit_dist_m = 0.0
+    self._exit_stop_s = 0.0
+
+  def mark_interrupted_turn(self, turn_uid: str, side: int, out_heading_deg: float,
+                            override_s: float = 0.0, now: float | None = None) -> None:
+    self._interruption = InterruptionContext(
+      turn_uid=str(turn_uid),
+      side=int(side),
+      out_heading_deg=float(out_heading_deg),
+      override_s=float(override_s),
+      start_s_cum=self._s_cum,
+      ts=time.monotonic() if now is None else float(now),
+    )
+    self._arc_had_override = True
+
+  def _flush_corner(self, now: float) -> None:
+    s_en = self._corner_start_s
+    s_ex = self._corner_exit_s
+    lat_ratio = self._arc_lat_active_ticks / float(max(self._arc_ticks, 1))
+    had_replay = self._arc_had_replay_actuating
+    had_override = self._arc_had_override
+    interruption = self._interruption
+
+    # Extract window slice [s_en - 34 m, s_ex + 22 m]
+    window = [dict(s) for s in self._samples if (s_en - 34.0) <= float(s["s_cum"]) <= (s_ex + 22.0)]
+    self._state = "IDLE"
+    self._interruption = None
+    self._reset_corner()
+
+    # Pure autonomous replay pass without override -> skip curve merge (DONE handles anchor/vision only)
+    if had_replay and not had_override and interruption is None:
+      return
+    # MADS-steered sweeping bend -> reject
+    if not had_override and interruption is None and lat_ratio > 0.50:
+      return
+
+    def _job() -> None:
+      cand, med_hacc = _build_bank_turn_from_slice(window, s_entry_hint=s_en, s_exit_hint=s_ex)
+      if cand is None:
+        if interruption is not None:
+          upd = self.store.record_unresolved_override(interruption.turn_uid)
+          if upd is not None and upd.trust_state == "shadow_only":
+            self._emit_event(HarvesterEvent("downgraded_shadow", interruption.side, interruption.turn_uid, now))
+        return
+
+      if interruption is not None:
+        same_turn = (
+          cand.side == interruption.side
+          and abs(wrap_deg(cand.out_heading_deg - interruption.out_heading_deg)) <= 25.0
+        )
+        if same_turn:
+          saved, action = self.store.upsert_turn(
+            cand,
+            target_uid=interruption.turn_uid,
+            weight_override=0.65,
+            is_override=True,
+            median_hacc_m=med_hacc,
+          )
+          if saved is not None:
+            self._emit_event(HarvesterEvent(action, saved.side, saved.turn_uid, now))
+          return
+        # Different turn (e.g., driver took Left instead of interrupted Right)
+        upd = self.store.record_unresolved_override(interruption.turn_uid)
+        if upd is not None and upd.trust_state == "shadow_only":
+          self._emit_event(HarvesterEvent("downgraded_shadow", interruption.side, interruption.turn_uid, now))
+        saved_other, action_other = self.store.upsert_turn(cand, median_hacc_m=med_hacc)
+        if saved_other is not None:
+          self._emit_event(HarvesterEvent(action_other, saved_other.side, saved_other.turn_uid, now))
+        return
+
+      saved, action = self.store.upsert_turn(cand, median_hacc_m=med_hacc)
+      if saved is not None:
+        self._emit_event(HarvesterEvent(action, saved.side, saved.turn_uid, now))
+
+    self._submit(_job)
+
+  def _handle_straight_abort_interruption(self, now: float) -> None:
+    ctx = self._interruption
+    if ctx is None:
+      return
+    self._interruption = None
+
+    def _job() -> None:
+      upd = self.store.record_unresolved_override(ctx.turn_uid)
+      if upd is not None and upd.trust_state == "shadow_only":
+        self._emit_event(HarvesterEvent("downgraded_shadow", ctx.side, ctx.turn_uid, now))
+
+    self._submit(_job)
+
+  def step(
+    self,
+    *,
+    dt: float,
+    rear_lat: float,
+    rear_lon: float,
+    heading_deg: float,
+    pose_valid: bool,
+    hacc_m: float,
+    v_ego: float,
+    yaw_rate_rad_s: float,
+    current_curvature: float,
+    lat_active: bool = False,
+    replay_actuating: bool = False,
+    driver_override: bool = False,
+    lane_y0_m: float | None = None,
+    left_edge_y5: float = -10.0,
+    right_edge_y5: float = 10.0,
+    left_edge_std: float = 10.0,
+    right_edge_std: float = 10.0,
+    left_edge_open_delta: float | None = None,
+    right_edge_open_delta: float | None = None,
+    vision_fp: tuple[int, ...] | None = None,
+    imu_yaw_rad: float | None = None,
+    now: float | None = None,
+  ) -> None:
+    if not pose_valid or hacc_m > 4.5:
+      return
+    if not (math.isfinite(rear_lat) and math.isfinite(rear_lon) and math.isfinite(heading_deg)):
+      return
+    t_now = time.monotonic() if now is None else float(now)
+
+    if not self._has_origin:
+      self._origin_lat = rear_lat
+      self._origin_lon = rear_lon
+      self._has_origin = True
+      self._odom_hdg_rad = math.radians(heading_deg)
+      self._imu_ref_hdg = self._odom_hdg_rad
+      self._prev_imu_yaw_rad = imu_yaw_rad if (imu_yaw_rad is not None and math.isfinite(imu_yaw_rad)) else None
+      self._imu_yaw_reject_ticks = 0
+
+    # Continuous 100 Hz SE(2) + IMU odometry (same math as RouteRecorder)
+    ds = 0.0
+    if 0.0 < dt <= 0.25 and math.isfinite(v_ego) and math.isfinite(yaw_rate_rad_s):
+      mid_hdg = self._odom_hdg_rad + 0.5 * yaw_rate_rad_s * dt
+      self._odom_e += v_ego * dt * math.sin(mid_hdg)
+      self._odom_n += v_ego * dt * math.cos(mid_hdg)
+      self._odom_hdg_rad = (self._odom_hdg_rad + yaw_rate_rad_s * dt) % (2.0 * math.pi)
+      if imu_yaw_rad is not None and math.isfinite(imu_yaw_rad):
+        if self._prev_imu_yaw_rad is None:
+          self._prev_imu_yaw_rad = imu_yaw_rad
+          self._imu_ref_hdg = self._odom_hdg_rad
+          self._imu_yaw_reject_ticks = 0
+        else:
+          dyaw = wrap_rad(imu_yaw_rad - self._prev_imu_yaw_rad)
+          if abs(dyaw) <= math.radians(8.0):
+            self._prev_imu_yaw_rad = imu_yaw_rad
+            self._imu_yaw_reject_ticks = 0
+            if abs(dyaw) > 1e-6:
+              self._imu_ref_hdg = (self._imu_ref_hdg + dyaw) % (2.0 * math.pi)
+              err = wrap_rad(self._imu_ref_hdg - self._odom_hdg_rad)
+              if abs(err) <= math.radians(8.0):
+                self._odom_hdg_rad = (self._odom_hdg_rad + 0.5 * err) % (2.0 * math.pi)
+              else:
+                self._imu_ref_hdg = self._odom_hdg_rad
+          else:
+            self._imu_yaw_reject_ticks += 1
+            if self._imu_yaw_reject_ticks >= 5:
+              self._prev_imu_yaw_rad = imu_yaw_rad
+              self._imu_ref_hdg = self._odom_hdg_rad
+              self._imu_yaw_reject_ticks = 0
+      if abs(current_curvature) <= 0.015 and v_ego >= 2.0 and hacc_m <= 2.5:
+        corr = 0.02 * wrap_rad(math.radians(heading_deg) - self._odom_hdg_rad)
+        self._odom_hdg_rad = (self._odom_hdg_rad + corr) % (2.0 * math.pi)
+        self._imu_ref_hdg = (self._imu_ref_hdg + corr) % (2.0 * math.pi)
+      ds = max(0.0, v_ego) * dt
+      self._s_cum += ds
+
+    ge, gn = latlon_to_enu(rear_lat, rear_lon, self._origin_lat, self._origin_lon)
+    if self._last_stored_xy is None or math.hypot(ge - self._last_stored_xy[0], gn - self._last_stored_xy[1]) >= 0.45 or v_ego < -0.2:
+      if self._last_stored_xy is None or math.hypot(ge - self._last_stored_xy[0], gn - self._last_stored_xy[1]) >= 0.25:
+        self._last_stored_xy = (ge, gn)
+        self._samples.append({
+          "s_cum": self._s_cum,
+          "lat": rear_lat,
+          "lon": rear_lon,
+          "heading_deg": heading_deg,
+          "v_ego": v_ego,
+          "hacc_m": hacc_m,
+          "odom_e": self._odom_e,
+          "odom_n": self._odom_n,
+          "odom_hdg_rad": self._odom_hdg_rad,
+          "lane_y0_m": lane_y0_m,
+          "left_edge_y5": left_edge_y5,
+          "right_edge_y5": right_edge_y5,
+          "left_edge_std": left_edge_std,
+          "right_edge_std": right_edge_std,
+          "edge_open_l": left_edge_open_delta,
+          "edge_open_r": right_edge_open_delta,
+          "vis_fp": list(vision_fp) if vision_fp is not None else None,
+        })
+        # Prune sliding ring buffer to 240 m
+        min_s = self._s_cum - 240.0
+        while len(self._samples) > 10 and float(self._samples[0]["s_cum"]) < min_s:
+          self._samples.pop(0)
+
+    # Corner state machine
+    in_curve = abs(current_curvature) >= 0.022 and v_ego >= 0.5
+    straight = abs(current_curvature) < 0.012
+
+    if self._state == "IDLE":
+      if in_curve:
+        self._state = "IN_CORNER"
+        self._corner_start_s = self._s_cum
+        self._corner_sign = 1 if current_curvature > 0 else -1
+        self._yaw_accum_deg = math.degrees(yaw_rate_rad_s) * dt
+        self._arc_ticks = 1
+        self._arc_lat_active_ticks = 1 if (lat_active and not driver_override) else 0
+        self._arc_had_replay_actuating = bool(replay_actuating)
+        self._arc_had_override = bool(driver_override or self._interruption is not None)
+      elif self._interruption is not None and (self._s_cum - self._interruption.start_s_cum) >= 22.0:
+        self._handle_straight_abort_interruption(t_now)
+
+    elif self._state == "IN_CORNER":
+      self._yaw_accum_deg += math.degrees(yaw_rate_rad_s) * dt
+      self._arc_ticks += 1
+      if lat_active and not driver_override:
+        self._arc_lat_active_ticks += 1
+      if replay_actuating:
+        self._arc_had_replay_actuating = True
+      if driver_override:
+        self._arc_had_override = True
+
+      if straight:
+        if abs(self._yaw_accum_deg) >= 35.0:
+          self._state = "EXITING"
+          self._corner_exit_s = self._s_cum
+          self._exit_dist_m = 0.0
+          self._exit_stop_s = 0.0
+        else:
+          self._state = "IDLE"
+          self._reset_corner()
+      elif (self._s_cum - self._corner_start_s) > 120.0:
+        self._state = "IDLE"
+        self._reset_corner()
+
+    elif self._state == "EXITING":
+      self._exit_dist_m += ds
+      if v_ego < 0.25:
+        self._exit_stop_s += dt
+      else:
+        self._exit_stop_s = 0.0
+
+      if self._exit_dist_m >= 15.0 or (self._exit_stop_s >= 2.0 and self._exit_dist_m >= 8.0):
+        self._flush_corner(t_now)
+      elif in_curve:
+        # Rapid S-curve: flush first corner if >= 8 m tail is present, then begin second corner
+        if self._exit_dist_m >= 8.0:
+          self._flush_corner(t_now)
+        else:
+          self._state = "IDLE"
+          self._reset_corner()
+        self._state = "IN_CORNER"
+        self._corner_start_s = self._s_cum
+        self._corner_sign = 1 if current_curvature > 0 else -1
+        self._yaw_accum_deg = math.degrees(yaw_rate_rad_s) * dt
+        self._arc_ticks = 1
+        self._arc_lat_active_ticks = 1 if (lat_active and not driver_override) else 0
+        self._arc_had_replay_actuating = bool(replay_actuating)
+        self._arc_had_override = bool(driver_override or self._interruption is not None)
+

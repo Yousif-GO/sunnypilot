@@ -579,7 +579,7 @@ class TestRouteReplaySystem(unittest.TestCase):
     with tempfile.TemporaryDirectory() as tmp:
       spath = Path(tmp) / "state.json"
       fpath = Path(tmp) / "fp.json"
-      save_replay_state({"mode": "off", "recording": False}, spath)
+      save_replay_state({"mode": "off", "recording": False, "auto_learn": False}, spath)
       pub = VisionFingerprintPublisher(fp_path=fpath, state_path=spath, period_s=0.05, state_poll_s=0.0)
       assert pub.maybe_publish(v, now=10.0) is False
       assert not fpath.exists()
