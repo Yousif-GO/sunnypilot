@@ -500,11 +500,11 @@ class ControlsExt(ModelStateBase):
     return l_open, r_open
 
   def _publish_route_replay_hud(self, cmd: RouteReplayCommand, now: float) -> None:
-    active = cmd.phase != RouteReplayPhase.OFF
+    active = (cmd.phase != RouteReplayPhase.OFF) or bool(cmd.toast)
     if not active and not self._route_replay_hud_was_active:
       return
     phase_changed = cmd.phase != self._prev_route_replay_phase
-    if not phase_changed and (now - self._route_replay_hud_last_t) < 0.10:
+    if not phase_changed and not cmd.toast and (now - self._route_replay_hud_last_t) < 0.10:
       return
     self._route_replay_hud_last_t = now
     self._route_replay_hud_was_active = active
@@ -512,6 +512,7 @@ class ControlsExt(ModelStateBase):
       "t": round(now, 3),
       "phase": cmd.phase.name,
       "mode": cmd.mode,
+      "source_mode": cmd.source_mode,
       "side": cmd.side.name,
       "dist_m": round(cmd.dist_to_entry_m, 1),
       "cte_m": round(cmd.cte_m, 2),
@@ -522,14 +523,20 @@ class ControlsExt(ModelStateBase):
       "rec_dist_m": round(cmd.rec_distance_m, 0),
       "rec_turns": int(cmd.rec_turns),
       "route_name": cmd.route_name,
+      "avail_r_m": round(cmd.avail_right_m, 1) if cmd.avail_right_m is not None else None,
+      "avail_l_m": round(cmd.avail_left_m, 1) if cmd.avail_left_m is not None else None,
+      "toast": cmd.toast,
+      "bank_turns": int(cmd.bank_turns_count),
+      "bank_cells": int(cmd.bank_cells_count),
+      "shadow_only": bool(cmd.active_shadow_only),
       "pts": [[p[0], p[1]] for p in cmd.hud_ego_pts[:45]] if active else [],
     }
     write_replay_hud_snapshot(payload)
 
   def update_route_replay(self, sm: messaging.SubMaster, dt: float, lat_ready: bool,
                           current_curvature: float, calibrated_pose,
-                          driver_override: bool) -> RouteReplayCommand:
-    """100 Hz GPS + SE(2) + Desire Commute Route Record/Replay."""
+                          driver_override: bool, lat_active: bool = False) -> RouteReplayCommand:
+    """100 Hz GPS + SE(2) + Vision Turn Bank & Commute Route Record/Replay."""
     CS = sm['carState']
     model_v2 = sm['modelV2']
     model_valid = bool(sm.alive['modelV2'] and sm.valid['modelV2'])
@@ -541,7 +548,9 @@ class ControlsExt(ModelStateBase):
     rear_lat, rear_lon, heading_deg, pose_valid = self._update_fused_rear_pose(dt, float(CS.vEgo), yaw_rate_rad_s)
     le_y5, re_y5, le_std, re_std = self._road_edge_y_at_5m(model_v2)
     le_open, re_open = self._road_edge_opening_deltas(model_v2) if model_valid else (None, None)
-    vis_fp = read_replay_vision_fp(now=now) if (self.route_replay.is_recording_or_active() or st.get("recording") or st.get("mode", "off") != "off") else None
+    vis_fp = read_replay_vision_fp(now=now) if (
+      self.route_replay.is_recording_or_active() or st.get("recording") or st.get("mode", "off") != "off" or st.get("auto_learn", True)
+    ) else None
 
     obs = RouteReplayObservation(
       dt=dt,
@@ -573,6 +582,7 @@ class ControlsExt(ModelStateBase):
       right_road_edge_open_delta=re_open,
       vision_fp=vis_fp,
       imu_yaw_rad=imu_yaw_rad,
+      lat_active=bool(lat_active),
     )
     cmd = self.route_replay.step(obs)
     self._publish_route_replay_hud(cmd, now)

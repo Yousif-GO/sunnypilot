@@ -1,18 +1,22 @@
-"""GPS + SE(2) + Desire Commute Route & Turn Record/Replay (Home -> Work).
+"""GPS + SE(2) + Vision Always-On Turn Bank & Commute Route Record/Replay.
 
-Records repeatable commute routes with reliable GNSS fixes (`hAcc <= 4.5 m`) and local
-SE(2) wheel/IMU turn geometry, automatically segments every corner (`|dyaw| >= 35 deg`),
-and replays turns safely under lateral-only MADS control:
-  1. Approaching a recorded turn (`APPROACH`), cancels day-to-day GNSS lateral drift online
-     against the recorded incoming road using vision lane center or same-side road edge,
-     and injects the turn `Desire` (`turnLeft` / `turnRight`) into `modeld_v2`.
-  2. Entering the turn (`TRACKING`), locks an anchor-referenced SE(2) wheel+IMU state
-     propagator with bounded complementary GNSS updates and tracks the exact 0.25 m curve via
-     Feedforward curvature + Pure-Pursuit + Stanley control + exit cosine vision blend.
-  3. Safety monitors: driver always owns longitudinal pedals (`CC.longActive = False`),
-     `shadow` mode never actuates (`override_active = False`), blindspot fails closed,
-     unbounded off-path / runaway speed / driver override (`>= 1.8 Nm` or `0.15 s` hold)
-     yields immediately without fighting the wheel.
+Supports two operating sources under lateral-only MADS control (`CC.longActive = False`):
+  - Global Street-Indexed Turn Bank (`source_mode="bank"`, default): always-on passive
+    ring-buffer harvesting (`auto_learn=True`), ~200 m spatial-grid local SE(2) turn
+    submaps, dual-slot nearest Left & Right turn lookup, SE(2) multi-pass curve averaging,
+    K=4 multi-experience vision localization, and HG-DAgger mid-turn driver-interruption
+    learning (re-weighting/replacing with the driver's corrected arc while rejecting aborts).
+  - Named Commute Routes (`source_mode="route"`): manual start/stop route recording with
+    Part 0/0.5 exact SE(2) closure and automatic saved-route repair.
+
+Execution & Safety:
+  - Never injects turn `Desire` into `modeld_v2` during `APPROACH` or `TRACKING`.
+  - Pure IMU + wheel-odometry SE(2) turn lock with heading-only GNSS fusion (`gnss_corr_gain=0.0`,
+    `gnss_hdg_corr_gain=1.0`), 5 m pre-entry lead-in, curb guard, and camera-verified straight
+    exit handoff gate.
+  - Fail-closed monitors: `shadow` / `auto_learn`-only never actuate (`override_active = False`),
+    blindspot aborts, runaway speed / off-path / driver override (`>= 1.8 Nm` or `0.15 s` hold)
+    yield immediately without fighting the wheel.
 """
 from __future__ import annotations
 
@@ -42,6 +46,12 @@ from openpilot.sunnypilot.selfdrive.controls.lib.route_replay_vision import (
   match_edge_opening_profile,
   match_vision_keyframes,
   match_vision_sequence,
+)
+from openpilot.sunnypilot.selfdrive.controls.lib.turn_bank import (
+  BankTurn,
+  DEFAULT_TURN_BANK_DIR,
+  PassiveTurnHarvester,
+  TurnBankStore,
 )
 
 TurnDirection = custom.ModelDataV2SP.TurnDirection
@@ -1460,6 +1470,7 @@ class RouteReplayObservation:
   right_road_edge_open_delta: float | None = None
   vision_fp: tuple[int, ...] | None = None
   imu_yaw_rad: float | None = None
+  lat_active: bool = False
 
 
 @dataclass(frozen=True)
@@ -1485,6 +1496,13 @@ class RouteReplayCommand:
   route_id: str = ""
   suppress_stage2: bool = False
   cal_passes: int = 1
+  source_mode: str = "bank"
+  avail_right_m: float | None = None
+  avail_left_m: float | None = None
+  toast: str = ""
+  bank_turns_count: int = 0
+  bank_cells_count: int = 0
+  active_shadow_only: bool = False
 
 
 def _solve_linear_spd(A: list[list[float]], b: list[float]) -> list[float] | None:
@@ -1714,15 +1732,23 @@ class RouteReplayController:
   def __init__(self, cfg: RouteReplayConfig | None = None,
                routes_dir: Path = DEFAULT_ROUTES_DIR,
                state_path: Path = DEFAULT_STATE_PATH,
+               bank_dir: Path | None = None,
                *, async_io: bool = True) -> None:
     self.cfg = cfg or RouteReplayConfig()
     self.routes_dir = Path(routes_dir)
     self.state_path = Path(state_path)
+    resolved_bank_dir = Path(bank_dir) if bank_dir is not None else (
+      DEFAULT_TURN_BANK_DIR if self.routes_dir == DEFAULT_ROUTES_DIR else (self.routes_dir.parent / "turn_bank")
+    )
     self._async_io = bool(async_io)
     self.recorder = RouteRecorder(self.routes_dir, async_io=async_io)
+    self.turn_bank = TurnBankStore(bank_dir=resolved_bank_dir, routes_dir=self.routes_dir)
+    self.harvester = PassiveTurnHarvester(self.turn_bank, async_io=async_io)
 
     self.phase = RouteReplayPhase.OFF
     self.mode = "off"
+    self.source_mode = "bank"
+    self.auto_learn = True
     self.auto_calibrate = True
     self.route: RecordedRoute | None = None
     self._loaded_route_id = ""
@@ -1732,10 +1758,21 @@ class RouteReplayController:
 
     self._route_idx: int | None = None
     self._off_route_ticks = 0
-    self._active_turn: RecordedTurn | None = None
+    self._active_turn: RecordedTurn | BankTurn | None = None
     self._completed_turn_ids: set[int] = set()
     self._completed_at_s: dict[int, float] = {}
     self._yielded_turn_id: int = -1
+
+    # Turn Bank dual-slot lookup & cooldown state
+    self._slot_right: tuple[BankTurn, float, float] | None = None
+    self._slot_left: tuple[BankTurn, float, float] | None = None
+    self._last_bank_query_t = -math.inf
+    self._last_bank_query_ll: tuple[float, float] | None = None
+    self._completed_bank_uids: dict[str, tuple[float, float, float]] = {}
+    self._yielded_bank_uids: dict[str, tuple[float, float]] = {}
+    self._sim_t = 0.0
+    self._toast_text = ""
+    self._toast_until_t = -math.inf
 
     # Online 2D camera+GPS bias, multi-pass calibration & local SE(2) state
     self._lat_bias_m = 0.0
@@ -1780,14 +1817,18 @@ class RouteReplayController:
     return self.mode in ("blinker", "auto") and not self.recorder.active
 
   def is_recording_or_active(self) -> bool:
-    return bool(self.recorder.active or self.mode != "off")
+    return bool(self.recorder.active or self.mode != "off" or self.auto_learn)
 
   def set_route(self, route: RecordedRoute | None) -> None:
     self.route = route
     self._loaded_route_id = route.route_id if route is not None else ""
+    if route is not None:
+      self.source_mode = "route"
     self._route_idx = None
     self._off_route_ticks = 0
     self._active_turn = None
+    self._slot_right = None
+    self._slot_left = None
     self._completed_turn_ids.clear()
     self._completed_at_s.clear()
     self._yielded_turn_id = -1
@@ -1826,6 +1867,8 @@ class RouteReplayController:
     if (now - self._last_state_poll_t) < 0.50:
       return self._cached_state
     self._last_state_poll_t = now
+    if self.turn_bank.sync_from_disk():
+      self._last_bank_query_t = -math.inf
     try:
       if self.state_path.exists():
         st_stat = self.state_path.stat()
@@ -1845,8 +1888,22 @@ class RouteReplayController:
     mode_req = str(st.get("mode", "off")).strip().lower()
     if mode_req not in REPLAY_MODES:
       mode_req = "off"
+    src_req = str(st.get("source_mode", self.source_mode)).strip().lower()
+    if src_req not in REPLAY_SOURCE_MODES:
+      src_req = "bank"
     sel_id = str(st.get("selected_route_id", "")).strip()
     self.auto_calibrate = bool(st.get("auto_calibrate", True))
+    self.auto_learn = bool(st.get("auto_learn", True))
+
+    if src_req != self.source_mode:
+      self.source_mode = src_req
+      self._active_turn = None
+      self._slot_right = None
+      self._slot_left = None
+      self._last_bank_query_t = -math.inf
+      self._reset_turn_tracking()
+      if self.phase not in (RouteReplayPhase.OFF, RouteReplayPhase.RECORDING):
+        self.phase = RouteReplayPhase.OFF_ROUTE
 
     if rec_req and not self.recorder.active:
       self.phase = RouteReplayPhase.RECORDING
@@ -1863,24 +1920,57 @@ class RouteReplayController:
         cur["selected_route_id"] = saved.route_id
         cur["save_seq"] = int(cur.get("save_seq", 0)) + 1
         save_replay_state(cur, self.state_path)
+        self.turn_bank.import_recorded_route(saved)
         self.set_route(saved)
 
       self.recorder.stop_and_save(on_saved=_on_saved)
       self.phase = RouteReplayPhase.OFF
 
     self.mode = mode_req
-    if sel_id and sel_id != self._loaded_route_id:
+    if self.source_mode == "route" and sel_id and sel_id != self._loaded_route_id:
       loaded = load_saved_route(sel_id, self.routes_dir)
       if loaded is not None:
         self.set_route(loaded)
+
+  def _active_toast(self) -> str:
+    return self._toast_text if self._sim_t <= self._toast_until_t else ""
+
+  def _poll_harvester_toast(self) -> None:
+    ev = self.harvester.pop_recent_event()
+    if ev is None:
+      return
+    s_ch = "R" if ev.side == 1 else "L"
+    if ev.kind == "saved_new":
+      self._toast_text = f"SAVED NEW {s_ch}"
+    elif ev.kind == "updated_override":
+      self._toast_text = f"UPDATED {s_ch} TURN"
+    elif ev.kind == "recovered_ready":
+      self._toast_text = f"RECOVERED {s_ch}"
+    elif ev.kind == "downgraded_shadow":
+      self._toast_text = f"BANK SHADOW {s_ch}"
+    else:
+      return
+    self._toast_until_t = self._sim_t + 3.0
+    self._last_bank_query_t = -math.inf
 
   def _cmd(self, obs: RouteReplayObservation, *, override_active: bool, hold_blinker_lat: bool,
            desired_curvature: float, reason: str,
            side: RouteReplaySide = RouteReplaySide.NONE,
            desire_dir: TurnDirection = TurnDirection.none,
            turn_id: int = -1, dist_to_entry_m: float = 0.0,
-           cte_m: float = 0.0, hud_pts: tuple[tuple[float, float], ...] = ()) -> RouteReplayCommand:
+           cte_m: float = 0.0, hud_pts: tuple[tuple[float, float], ...] = (),
+           avail_right_m: float | None = None,
+           avail_left_m: float | None = None,
+           active_shadow_only: bool = False) -> RouteReplayCommand:
     suppress = bool(self.recorder.active or (obs.mode != "off" and self.mode != "off"))
+    b_stats = self.turn_bank.stats() if self.source_mode == "bank" else {"turns": 0, "cells": 0}
+    cal_p = self.route.cal_passes if (self.source_mode == "route" and self.route is not None) else (
+      self._active_turn.cal_passes if self._active_turn is not None else 1
+    )
+    r_name = (
+      self.recorder.name if self.recorder.active
+      else (f"turn bank ({b_stats['turns']}T)" if self.source_mode == "bank" else (self.route.name if self.route is not None else ""))
+    )
     return RouteReplayCommand(
       phase=self.phase,
       mode=self.mode,
@@ -1899,16 +1989,30 @@ class RouteReplayController:
       hud_ego_pts=hud_pts,
       rec_distance_m=self.recorder._est_distance_m if self.recorder.active else 0.0,
       rec_turns=self.recorder._est_turns if self.recorder.active else 0,
-      route_name=self.route.name if self.route is not None else self.recorder.name,
-      route_id=self._loaded_route_id,
+      route_name=r_name,
+      route_id=self._loaded_route_id if self.source_mode == "route" else "turn_bank",
       suppress_stage2=suppress,
-      cal_passes=self.route.cal_passes if self.route is not None else 1,
+      cal_passes=cal_p,
+      source_mode=self.source_mode,
+      avail_right_m=avail_right_m,
+      avail_left_m=avail_left_m,
+      toast=self._active_toast(),
+      bank_turns_count=int(b_stats["turns"]),
+      bank_cells_count=int(b_stats["cells"]),
+      active_shadow_only=active_shadow_only,
     )
 
   def _yield_turn(self, obs: RouteReplayObservation, reason: str) -> RouteReplayCommand:
     turn = self._active_turn
     tid = turn.turn_id if turn is not None else -1
     side = RouteReplaySide.RIGHT if (turn and turn.side == 1) else (RouteReplaySide.LEFT if turn else RouteReplaySide.NONE)
+    if isinstance(turn, BankTurn):
+      self._yielded_bank_uids[turn.turn_uid] = (turn.anchor_lat, turn.anchor_lon)
+      if reason == "driver_override" and self.auto_learn:
+        s_ego_now = turn.pts_s[min(self._path_idx, len(turn.pts_s) - 1)] if turn.pts_s else 0.0
+        self.harvester.mark_interrupted_turn(
+          turn.turn_uid, turn.side, turn.out_heading_deg, override_s=s_ego_now, now=self._sim_t,
+        )
     self.phase = RouteReplayPhase.YIELDED
     self._yielded_turn_id = tid
     self._active_turn = None
@@ -1975,17 +2079,37 @@ class RouteReplayController:
         if len(self._app_vis_s_hist) > 36:
           self._app_vis_s_hist.pop(0)
           self._app_vis_fp_hist.pop(0)
-    if len(self._app_vis_s_hist) >= 5 and len(turn.approach_vis_fps) >= 5:
-      vis_shift, _ = match_vision_sequence(
-        self._app_vis_s_hist, self._app_vis_fp_hist,
-        turn.approach_vis_s, turn.approach_vis_fps,
-        max_shift_m=cfg.max_lon_bias_m,
-        min_sim=cfg.vision_min_sim,
-        min_margin=cfg.vision_seq_min_margin,
-        min_bank_contrast=cfg.vision_min_bank_contrast,
-      )
-      if vis_shift is not None:
-        raw_lon = _clamp(vis_shift, -cfg.max_lon_bias_m, cfg.max_lon_bias_m)
+    if len(self._app_vis_s_hist) >= 5:
+      best_vis_shift: float | None = None
+      best_vis_sim = -1.0
+      if isinstance(turn, BankTurn) and turn.vis_experiences:
+        for exp in turn.vis_experiences:
+          if len(exp.vis_fps) < 5:
+            continue
+          v_sh, v_sm = match_vision_sequence(
+            self._app_vis_s_hist, self._app_vis_fp_hist,
+            exp.vis_s, exp.vis_fps,
+            max_shift_m=cfg.max_lon_bias_m,
+            min_sim=cfg.vision_min_sim,
+            min_margin=cfg.vision_seq_min_margin,
+            min_bank_contrast=cfg.vision_min_bank_contrast,
+          )
+          if v_sh is not None and v_sm > best_vis_sim:
+            best_vis_sim = v_sm
+            best_vis_shift = v_sh
+      elif len(turn.approach_vis_fps) >= 5:
+        v_sh, v_sm = match_vision_sequence(
+          self._app_vis_s_hist, self._app_vis_fp_hist,
+          turn.approach_vis_s, turn.approach_vis_fps,
+          max_shift_m=cfg.max_lon_bias_m,
+          min_sim=cfg.vision_min_sim,
+          min_margin=cfg.vision_seq_min_margin,
+          min_bank_contrast=cfg.vision_min_bank_contrast,
+        )
+        if v_sh is not None:
+          best_vis_shift = v_sh
+      if best_vis_shift is not None:
+        raw_lon = _clamp(best_vis_shift, -cfg.max_lon_bias_m, cfg.max_lon_bias_m)
         step = _clamp(cfg.lon_bias_alpha * (raw_lon - self._lon_bias_m), -cfg.lon_bias_max_step_m, cfg.lon_bias_max_step_m)
         self._lon_bias_m = _clamp(self._lon_bias_m + step, -cfg.max_lon_bias_m, cfg.max_lon_bias_m)
         used_vis = True
@@ -2078,7 +2202,87 @@ class RouteReplayController:
         cmd_curv += cfg.curb_guard_gain * pen
     return cmd_curv
 
+  def _prune_bank_cooldowns(self, rear_lat: float, rear_lon: float) -> set[str]:
+    for uid in list(self._completed_bank_uids):
+      alat, alon, done_t = self._completed_bank_uids[uid]
+      de, dn = latlon_to_enu(rear_lat, rear_lon, alat, alon)
+      dist = math.hypot(de, dn)
+      if dist > 40.0 or (dist > 25.0 and (self._sim_t - done_t) >= 15.0):
+        del self._completed_bank_uids[uid]
+    for uid in list(self._yielded_bank_uids):
+      alat, alon = self._yielded_bank_uids[uid]
+      de, dn = latlon_to_enu(rear_lat, rear_lon, alat, alon)
+      if math.hypot(de, dn) > 25.0:
+        del self._yielded_bank_uids[uid]
+    return set(self._completed_bank_uids) | set(self._yielded_bank_uids)
+
+  def _refresh_bank_slots(self, obs: RouteReplayObservation) -> None:
+    need_query = (self._sim_t - self._last_bank_query_t) >= 0.20
+    if not need_query and self._last_bank_query_ll is not None:
+      de, dn = latlon_to_enu(obs.rear_lat, obs.rear_lon, self._last_bank_query_ll[0], self._last_bank_query_ll[1])
+      if math.hypot(de, dn) >= 2.0:
+        need_query = True
+    elif self._last_bank_query_ll is None:
+      need_query = True
+
+    if need_query:
+      excl = self._prune_bank_cooldowns(obs.rear_lat, obs.rear_lon)
+      self._slot_right, self._slot_left = self.turn_bank.query_upcoming_turns(
+        obs.rear_lat, obs.rear_lon, obs.heading_deg,
+        max_lookahead_m=45.0, min_lookahead_m=-4.5, max_lat_corridor_m=6.5, max_hdg_err_deg=30.0,
+        exclude_uids=excl,
+      )
+      self._last_bank_query_t = self._sim_t
+      self._last_bank_query_ll = (obs.rear_lat, obs.rear_lon)
+
+  def _live_slot_metrics(self, slot: tuple[BankTurn, float, float] | None, obs: RouteReplayObservation) -> tuple[BankTurn, float, float] | None:
+    if slot is None:
+      return None
+    turn = slot[0]
+    ego_e, ego_n = latlon_to_enu(obs.rear_lat, obs.rear_lon, turn.anchor_lat, turn.anchor_lon)
+    in_rad = math.radians(turn.in_heading_deg)
+    dist_to_entry = -(ego_e * math.sin(in_rad) + ego_n * math.cos(in_rad))
+    lat_rel = ego_e * math.cos(in_rad) - ego_n * math.sin(in_rad)
+    if dist_to_entry < -5.5 or dist_to_entry > 48.0 or abs(lat_rel) > 8.0:
+      return None
+    return (turn, dist_to_entry, lat_rel)
+
   def step(self, obs: RouteReplayObservation) -> RouteReplayCommand:
+    self._sim_t += max(0.0, obs.dt)
+    self._poll_harvester_toast()
+    cmd = self._step_inner(obs)
+    if self.auto_learn and not self.recorder.active:
+      self.harvester.step(
+        dt=obs.dt,
+        rear_lat=obs.rear_lat,
+        rear_lon=obs.rear_lon,
+        heading_deg=obs.heading_deg,
+        pose_valid=obs.pose_valid,
+        hacc_m=obs.hacc_m,
+        v_ego=obs.v_ego,
+        yaw_rate_rad_s=obs.yaw_rate_rad_s,
+        current_curvature=obs.current_curvature,
+        lat_active=obs.lat_active,
+        replay_actuating=cmd.override_active,
+        driver_override=obs.driver_override,
+        lane_y0_m=obs.lane_y0_m,
+        left_edge_y5=obs.left_road_edge_y5,
+        right_edge_y5=obs.right_road_edge_y5,
+        left_edge_std=obs.left_road_edge_std,
+        right_edge_std=obs.right_road_edge_std,
+        left_edge_open_delta=obs.left_road_edge_open_delta,
+        right_edge_open_delta=obs.right_road_edge_open_delta,
+        vision_fp=obs.vision_fp,
+        imu_yaw_rad=obs.imu_yaw_rad,
+        now=self._sim_t,
+      )
+      self._poll_harvester_toast()
+      toast_now = self._active_toast()
+      if toast_now != cmd.toast:
+        cmd = replace(cmd, toast=toast_now)
+    return cmd
+
+  def _step_inner(self, obs: RouteReplayObservation) -> RouteReplayCommand:
     cfg = self.cfg
     mc = obs.model_curvature
 
@@ -2106,13 +2310,14 @@ class RouteReplayController:
       return self._cmd(obs, override_active=False, hold_blinker_lat=False, desired_curvature=mc, reason="off")
 
     is_shadow = (obs.mode == "shadow")
-    if self.route is None or not obs.pose_valid or obs.hacc_m > cfg.max_gps_hacc_m:
+    in_bank_mode = (self.source_mode == "bank")
+    if (not in_bank_mode and self.route is None) or not obs.pose_valid or obs.hacc_m > cfg.max_gps_hacc_m:
       if self.phase != RouteReplayPhase.TRACKING:
         self.phase = RouteReplayPhase.OFF_ROUTE
         self._active_turn = None
         return self._cmd(
           obs, override_active=False, hold_blinker_lat=False, desired_curvature=mc,
-          reason="no_route" if self.route is None else "weak_gps",
+          reason="no_route" if (not in_bank_mode and self.route is None) else "weak_gps",
         )
 
     # Maintain continuous inter-turn SE(2) odometry for multi-leg pose-graph map calibration
@@ -2139,7 +2344,7 @@ class RouteReplayController:
 
     # 4. DONE cooldown until past exit window
     if self.phase == RouteReplayPhase.DONE:
-      if self.route is not None:
+      if not in_bank_mode and self.route is not None:
         m = self.route.match_pose(obs.rear_lat, obs.rear_lon, obs.heading_deg, prev_idx=self._route_idx,
                                   max_dist_m=cfg.max_route_dist_m, max_hdg_deg=cfg.max_route_hdg_deg)
         if m is not None:
@@ -2307,7 +2512,6 @@ class RouteReplayController:
           else:
             immediate_cap_done = True
       else:
-        # If camera-ready triggered early handoff and model spikes again before max cap, cancel blend and stay straight
         if (not self._exit_blend_forced) and (not past_max_exit) and (
             (not obs.model_valid) or abs(mc) > 2.0 * cfg.exit_model_max_kappa):
           self._exit_blend_active = False
@@ -2319,12 +2523,23 @@ class RouteReplayController:
           self._exit_blend_elapsed_s += obs.dt
 
       if immediate_cap_done or (self._exit_blend_active and (is_shadow or self._exit_blend_elapsed_s >= cfg.exit_handoff_blend_s)):
-        if self._entry_odom_snapshot is not None:
-          self._pass_anchor_records[turn.turn_id] = self._entry_odom_snapshot
-        if self.auto_calibrate and abs(cte_m) <= 2.2 and obs.hacc_m <= 2.5:
-          self._maybe_refine_and_save_route(turn, list(self._pass_buf))
-        self._completed_turn_ids.add(turn.turn_id)
-        self._completed_at_s[turn.turn_id] = turn.s_route_exit
+        if isinstance(turn, BankTurn):
+          self._completed_bank_uids[turn.turn_uid] = (turn.anchor_lat, turn.anchor_lon, self._sim_t)
+          # Clean autonomous replay refines anchor/baselines/vision ONLY; shadow is harvested by PassiveTurnHarvester
+          if not is_shadow and abs(cte_m) <= 2.2 and obs.hacc_m <= 2.5:
+            uid_done = turn.turn_uid
+            samples_copy = list(self._pass_buf)
+            auto_cal_flag = self.auto_calibrate
+            self.harvester._submit(
+              lambda: self.turn_bank.refine_from_clean_replay(uid_done, samples_copy, auto_calibrate=auto_cal_flag)
+            )
+        else:
+          if self._entry_odom_snapshot is not None:
+            self._pass_anchor_records[turn.turn_id] = self._entry_odom_snapshot
+          if self.auto_calibrate and abs(cte_m) <= 2.2 and obs.hacc_m <= 2.5:
+            self._maybe_refine_and_save_route(turn, list(self._pass_buf))
+          self._completed_turn_ids.add(turn.turn_id)
+          self._completed_at_s[turn.turn_id] = turn.s_route_exit
         self._yielded_turn_id = -1
         self.phase = RouteReplayPhase.DONE
         return self._cmd(
@@ -2397,61 +2612,115 @@ class RouteReplayController:
         hud_pts=hud_pts,
       )
 
-    # 6. Localization along global route when FOLLOWING_ROUTE / APPROACH / OFF_ROUTE
-    match = self.route.match_pose(
-      obs.rear_lat, obs.rear_lon, obs.heading_deg,
-      prev_idx=self._route_idx,
-      max_dist_m=cfg.max_route_dist_m,
-      max_hdg_deg=cfg.max_route_hdg_deg,
-      allow_global_fallback=(self._route_idx is None or self._off_route_ticks >= 200),
-    )
-    if match is None:
-      self._off_route_ticks += 1
-      self.phase = RouteReplayPhase.OFF_ROUTE
-      self._active_turn = None
-      self._reset_turn_tracking()
-      return self._cmd(obs, override_active=False, hold_blinker_lat=False, desired_curvature=mc, reason="off_route")
+    # 6. Dual-slot Turn Bank street lookup OR legacy single-route localization
+    avail_r_m: float | None = None
+    avail_l_m: float | None = None
+    upcoming: RecordedTurn | BankTurn | None = None
+    s_rel_gps = 0.0
+    r_cte = 0.0
+    bank_auto_allowed = False
+    active_shadow_only = False
 
-    self._off_route_ticks = 0
-    r_idx, s_route, _, r_cte = match
-    self._route_idx = r_idx
-    if self._yielded_turn_id >= 0:
-      # Clear yielded latch once far away (> 30 m) from yielded turn
-      yt = next((t for t in self.route.turns if t.turn_id == self._yielded_turn_id), None)
-      if yt is None or s_route > yt.s_route_exit + 20.0 or s_route < yt.s_route_start - 15.0:
-        self._yielded_turn_id = -1
+    if in_bank_mode:
+      self._refresh_bank_slots(obs)
+      slot_r = self._live_slot_metrics(self._slot_right, obs)
+      slot_l = self._live_slot_metrics(self._slot_left, obs)
+      avail_r_m = max(0.0, slot_r[1]) if slot_r is not None else None
+      avail_l_m = max(0.0, slot_l[1]) if slot_l is not None else None
 
-    upcoming = self._find_upcoming_turn(s_route, obs.heading_deg)
-    if upcoming is None:
-      self.phase = RouteReplayPhase.FOLLOWING_ROUTE
-      self._active_turn = None
-      self._reset_turn_tracking()
-      return self._cmd(
-        obs, override_active=False, hold_blinker_lat=False, desired_curvature=mc,
-        reason="following_route", cte_m=r_cte,
+      if slot_r is None and slot_l is None:
+        self.phase = RouteReplayPhase.FOLLOWING_ROUTE
+        self._active_turn = None
+        self._reset_turn_tracking()
+        return self._cmd(
+          obs, override_active=False, hold_blinker_lat=False, desired_curvature=mc,
+          reason="bank_scanning",
+        )
+
+      right_sig = obs.right_blinker and not obs.left_blinker
+      left_sig = obs.left_blinker and not obs.right_blinker
+      chosen_slot: tuple[BankTurn, float, float] | None = None
+      if right_sig and slot_r is not None:
+        chosen_slot = slot_r
+      elif left_sig and slot_l is not None:
+        chosen_slot = slot_l
+      else:
+        # Unblinkered preview (nearest slot) + strict auto-mode eligibility check
+        r_ready = slot_r is not None and slot_r[0].trust_state == "ready"
+        l_ready = slot_l is not None and slot_l[0].trust_state == "ready"
+        if slot_r is not None and (slot_l is None or slot_r[1] <= slot_l[1]):
+          chosen_slot = slot_r
+        else:
+          chosen_slot = slot_l
+        if obs.mode == "auto" and (r_ready != l_ready) and chosen_slot is not None:
+          if chosen_slot[0].trust_state == "ready" and chosen_slot[0].clean_passes >= 2:
+            bank_auto_allowed = True
+
+      assert chosen_slot is not None
+      upcoming, raw_dist, r_cte = chosen_slot
+      s_rel_gps = -raw_dist
+      active_shadow_only = (upcoming.trust_state != "ready")
+    else:
+      assert self.route is not None
+      match = self.route.match_pose(
+        obs.rear_lat, obs.rear_lon, obs.heading_deg,
+        prev_idx=self._route_idx,
+        max_dist_m=cfg.max_route_dist_m,
+        max_hdg_deg=cfg.max_route_hdg_deg,
+        allow_global_fallback=(self._route_idx is None or self._off_route_ticks >= 200),
       )
+      if match is None:
+        self._off_route_ticks += 1
+        self.phase = RouteReplayPhase.OFF_ROUTE
+        self._active_turn = None
+        self._reset_turn_tracking()
+        return self._cmd(obs, override_active=False, hold_blinker_lat=False, desired_curvature=mc, reason="off_route")
 
-    # 7. APPROACHING a recorded turn: calibrate 2D camera+GPS bias, NEVER inject Desire early
-    if self._active_turn is None or self._active_turn.turn_id != upcoming.turn_id:
+      self._off_route_ticks = 0
+      r_idx, s_route, _, r_cte = match
+      self._route_idx = r_idx
+      if self._yielded_turn_id >= 0:
+        yt = next((t for t in self.route.turns if t.turn_id == self._yielded_turn_id), None)
+        if yt is None or s_route > yt.s_route_exit + 20.0 or s_route < yt.s_route_start - 15.0:
+          self._yielded_turn_id = -1
+
+      upcoming = self._find_upcoming_turn(s_route, obs.heading_deg)
+      if upcoming is None:
+        self.phase = RouteReplayPhase.FOLLOWING_ROUTE
+        self._active_turn = None
+        self._reset_turn_tracking()
+        return self._cmd(
+          obs, override_active=False, hold_blinker_lat=False, desired_curvature=mc,
+          reason="following_route", cte_m=r_cte,
+        )
+      s_rel_gps = s_route - upcoming.s_route_entry
+
+    # 7. APPROACHING a turn: calibrate 2D camera+GPS bias, NEVER inject Desire early
+    same_active = False
+    if self._active_turn is not None:
+      if isinstance(self._active_turn, BankTurn) and isinstance(upcoming, BankTurn):
+        same_active = (self._active_turn.turn_uid == upcoming.turn_uid)
+      elif not isinstance(self._active_turn, BankTurn) and not isinstance(upcoming, BankTurn):
+        same_active = (self._active_turn.turn_id == upcoming.turn_id)
+    if not same_active:
       self._active_turn = upcoming
       self._reset_turn_tracking()
     turn = upcoming
     self.phase = RouteReplayPhase.APPROACH
     side_enum = RouteReplaySide.RIGHT if turn.side == 1 else RouteReplaySide.LEFT
-    s_rel_gps = s_route - turn.s_route_entry
 
     ego_e, ego_n = latlon_to_enu(obs.rear_lat, obs.rear_lon, turn.anchor_lat, turn.anchor_lon)
     if -32.0 <= s_rel_gps <= 0.5:
       self._update_approach_bias(obs, turn, ego_e, ego_n, s_rel_gps)
 
-    dist_to_entry = (turn.s_route_entry - s_route) + self._lon_bias_m
+    dist_to_entry = (-s_rel_gps) + self._lon_bias_m
 
     shifted_e = ego_e - self._shift_e
     shifted_n = ego_n - self._shift_n
     idx_loc = turn.closest_index(shifted_e, shifted_n, start_idx=self._path_idx, window=90)
     self._path_idx = idx_loc
 
-    # Buffer decimated approach samples for multi-pass route refinement
+    # Buffer decimated approach samples for multi-pass refinement
     if obs.pose_valid and (s_rel_gps - self._pass_last_sample_s) >= 0.45 and len(self._pass_buf) < 160:
       self._pass_last_sample_s = s_rel_gps
       side_edge_y5 = obs.right_road_edge_y5 if turn.side == 1 else obs.left_road_edge_y5
@@ -2471,7 +2740,6 @@ class RouteReplayController:
         "vis_fp": obs.vision_fp,
       })
 
-    # Phase 1 safety fix: NEVER emit Desire during straight APPROACH while modelV2 owns steering
     bsm = obs.right_blindspot if turn.side == 1 else obs.left_blindspot
     desire_dir = TurnDirection.none
 
@@ -2487,11 +2755,17 @@ class RouteReplayController:
     else:
       hud_pts = self._last_hud_pts
 
-    # Mode-specific blinker confirmation gate
+    # Mode-specific blinker confirmation gate (with strict bank auto & shadow_only guards)
     blinker_ok = (turn.side == 1 and obs.right_blinker and not obs.left_blinker) or (
       turn.side == -1 and obs.left_blinker and not obs.right_blinker
     )
-    trigger_ok = (obs.mode in ("auto", "shadow")) or (obs.mode == "blinker" and blinker_ok)
+    if active_shadow_only:
+      trigger_ok = is_shadow
+    elif in_bank_mode:
+      trigger_ok = is_shadow or blinker_ok or (obs.mode == "auto" and bank_auto_allowed)
+    else:
+      trigger_ok = (obs.mode in ("auto", "shadow")) or (obs.mode == "blinker" and blinker_ok)
+
     at_entry = dist_to_entry <= cfg.entry_lead_m
     speed_ok = obs.v_ego <= cfg.v_track_entry_max_ms and obs.v_ego >= cfg.v_standstill_ms
 
@@ -2514,25 +2788,34 @@ class RouteReplayController:
       self._pass_last_track_t = -math.inf
       if obs.pose_valid:
         self._entry_odom_snapshot = (self._cont_odom_e, self._cont_odom_n, self._lat_bias_m, obs.hacc_m)
-      enter_desire = TurnDirection.none
       side_tag = "r" if turn.side == 1 else "l"
       return self._cmd(
         obs,
-        override_active=not is_shadow,
-        hold_blinker_lat=not is_shadow,
-        desired_curvature=mc if is_shadow else obs.current_curvature,
+        override_active=(not is_shadow and not active_shadow_only),
+        hold_blinker_lat=(not is_shadow and not active_shadow_only),
+        desired_curvature=mc if (is_shadow or active_shadow_only) else obs.current_curvature,
         reason=f"enter_{obs.mode}_{side_tag}",
         side=side_enum,
-        desire_dir=enter_desire,
+        desire_dir=TurnDirection.none,
         turn_id=turn.turn_id,
         dist_to_entry_m=0.0,
         cte_m=0.0,
         hud_pts=hud_pts,
+        avail_right_m=avail_r_m,
+        avail_left_m=avail_l_m,
+        active_shadow_only=active_shadow_only,
       )
 
-    # Still in APPROACH: hold blinker lat pause off in blinker mode when blinker is confirmed
-    hold_lat = (not is_shadow) and (obs.mode == "blinker") and blinker_ok and (obs.v_ego <= cfg.v_approach_max_ms)
+    # Still in APPROACH: hold blinker lat pause off in blinker/auto mode only when blinker is confirmed on a ready turn
+    hold_lat = (
+      (not is_shadow)
+      and (not active_shadow_only)
+      and (obs.mode in ("blinker", "auto"))
+      and blinker_ok
+      and (obs.v_ego <= cfg.v_approach_max_ms)
+    )
     side_tag = "r" if turn.side == 1 else "l"
+    show_ribbon = (not in_bank_mode) or is_shadow or blinker_ok or bank_auto_allowed
     return self._cmd(
       obs,
       override_active=False,
@@ -2544,5 +2827,8 @@ class RouteReplayController:
       turn_id=turn.turn_id,
       dist_to_entry_m=max(0.0, dist_to_entry),
       cte_m=r_cte,
-      hud_pts=hud_pts,
+      hud_pts=hud_pts if show_ribbon else (),
+      avail_right_m=avail_r_m,
+      avail_left_m=avail_l_m,
+      active_shadow_only=active_shadow_only,
     )

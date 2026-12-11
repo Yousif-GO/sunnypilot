@@ -145,6 +145,7 @@ class Controls(ControlsExt):
     lat_mads_ready = self.get_lat_active(self.sm, ignore_blinker=True)
     replay_cmd = self.update_route_replay(
       self.sm, DT_CTRL, bool(lat_mads_ready), self.curvature, self.calibrated_pose, stage2_steering_pressed,
+      lat_active=bool(getattr(self, "_prev_lat_active", False)),
     )
     stage2_steer_effective = bool(self.stage2_steer_enabled and not replay_cmd.suppress_stage2)
     stage2_turn_allowed = should_allow_stage2_turn_steer(
@@ -174,6 +175,7 @@ class Controls(ControlsExt):
       blinker_pause = False
     CC.latActive = _lat_active and not CS.steerFaultTemporary and not CS.steerFaultPermanent and \
                    not blinker_pause and (not standstill or self.CP.steerAtStandstill)
+    self._prev_lat_active = bool(CC.latActive)
     # custom-c4: lateral-only mode — disengage longitudinal control so the driver always controls throttle/brake
     CC.longActive = False
 

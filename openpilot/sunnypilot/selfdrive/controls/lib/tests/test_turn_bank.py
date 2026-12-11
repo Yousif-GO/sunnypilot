@@ -8,11 +8,18 @@ import unittest
 
 import numpy as np
 
+from openpilot.cereal import custom
 from openpilot.sunnypilot.selfdrive.controls.lib.map_road_graph import (
   enu_to_latlon,
   wrap_deg,
+  wrap_rad,
 )
 from openpilot.sunnypilot.selfdrive.controls.lib.route_replay import (
+  RouteReplayConfig,
+  RouteReplayController,
+  RouteReplayObservation,
+  RouteReplayPhase,
+  RouteReplaySide,
   build_recorded_route,
   save_replay_state,
   save_route_atomic,
@@ -460,6 +467,335 @@ class TestTurnBank(unittest.TestCase):
       # Explicit mode=off + recording=False + auto_learn=False -> disabled
       save_replay_state({"mode": "off", "recording": False, "auto_learn": False}, st_path)
       assert pub.maybe_publish(vec, now=1.4) is False
+
+  def test_dual_slot_bank_blinker_selection_and_blinker_flip_bias_reset(self):
+    with tempfile.TemporaryDirectory() as tmp:
+      bank_dir = Path(tmp) / "turn_bank"
+      store = TurnBankStore(bank_dir=bank_dir)
+      t_r = _make_bank_turn(self.REF_LAT, self.REF_LON, in_hdg_deg=0.0, side=1, radius_m=12.0, ts=100.0)
+      t_l = _make_bank_turn(self.REF_LAT, self.REF_LON, in_hdg_deg=0.0, side=-1, radius_m=12.0, ts=110.0)
+      store.upsert_turn(t_r)
+      store.upsert_turn(t_l)
+
+      ctrl = RouteReplayController(
+        routes_dir=Path(tmp) / "routes",
+        state_path=Path(tmp) / "state.json",
+        bank_dir=bank_dir,
+        async_io=False,
+      )
+      ctrl.mode = "blinker"
+      ctrl.source_mode = "bank"
+      ctrl.auto_learn = True
+
+      # Approach 20 m south with NO blinker -> both slots exposed in HUD, zero actuation, Desire.none, suppress_stage2=True
+      lat_p, lon_p = enu_to_latlon(0.8, -20.0, self.REF_LAT, self.REF_LON)
+      cmd0 = ctrl.step(RouteReplayObservation(
+        dt=0.02, mode="blinker", lat_ready=True, v_ego=5.0,
+        yaw_rate_rad_s=0.0, current_curvature=0.0, steering_angle_deg=0.0,
+        left_blinker=False, right_blinker=False,
+        left_blindspot=False, right_blindspot=False,
+        driver_override=False, model_curvature=0.0, model_valid=True,
+        rear_lat=lat_p, rear_lon=lon_p, heading_deg=0.0,
+        hacc_m=0.4, gps_fused=True, pose_valid=True, lane_y0_m=0.0,
+      ))
+      assert cmd0.override_active is False
+      assert cmd0.hold_blinker_lat is False
+      assert cmd0.desire_dir == custom.ModelDataV2SP.TurnDirection.none
+      assert cmd0.suppress_stage2 is True
+      assert cmd0.avail_right_m is not None and 15.0 <= cmd0.avail_right_m <= 25.0
+      assert cmd0.avail_left_m is not None and 15.0 <= cmd0.avail_left_m <= 25.0
+
+      # Flick right blinker -> builds positive lateral bias for RIGHT slot
+      for k in range(20):
+        lat_k, lon_k = enu_to_latlon(0.8, -19.0 + 0.1 * k, self.REF_LAT, self.REF_LON)
+        cmd_r = ctrl.step(RouteReplayObservation(
+          dt=0.02, mode="blinker", lat_ready=True, v_ego=5.0,
+          yaw_rate_rad_s=0.0, current_curvature=0.0, steering_angle_deg=0.0,
+          left_blinker=False, right_blinker=True,
+          left_blindspot=False, right_blindspot=False,
+          driver_override=False, model_curvature=0.0, model_valid=True,
+          rear_lat=lat_k, rear_lon=lon_k, heading_deg=0.0,
+          hacc_m=0.4, gps_fused=True, pose_valid=True, lane_y0_m=0.0,
+        ))
+      assert cmd_r.side == RouteReplaySide.RIGHT
+      assert cmd_r.hold_blinker_lat is True
+      assert cmd_r.lat_bias_m > 0.35
+
+      # Flip blinker from Right to Left mid-approach -> bias MUST reset cleanly (not carry stale Right bias)
+      cmd_l = ctrl.step(RouteReplayObservation(
+        dt=0.02, mode="blinker", lat_ready=True, v_ego=5.0,
+        yaw_rate_rad_s=0.0, current_curvature=0.0, steering_angle_deg=0.0,
+        left_blinker=True, right_blinker=False,
+        left_blindspot=False, right_blindspot=False,
+        driver_override=False, model_curvature=0.0, model_valid=True,
+        rear_lat=lat_k, rear_lon=lon_k, heading_deg=0.0,
+        hacc_m=0.4, gps_fused=True, pose_valid=True, lane_y0_m=0.0,
+      ))
+      assert cmd_l.side == RouteReplaySide.LEFT
+      assert abs(cmd_l.lat_bias_m) < 0.12
+
+  def test_auto_mode_bank_safety_gate_ambiguous_and_single_pass(self):
+    with tempfile.TemporaryDirectory() as tmp:
+      bank_dir = Path(tmp) / "turn_bank"
+      store = TurnBankStore(bank_dir=bank_dir)
+      t_r = _make_bank_turn(self.REF_LAT, self.REF_LON, in_hdg_deg=0.0, side=1, radius_m=12.0, ts=100.0)
+      store.upsert_turn(t_r)  # clean_passes == 1
+
+      ctrl = RouteReplayController(
+        routes_dir=Path(tmp) / "routes",
+        state_path=Path(tmp) / "state.json",
+        bank_dir=bank_dir,
+        async_io=False,
+      )
+      ctrl.mode = "auto"
+      ctrl.source_mode = "bank"
+      ctrl.auto_learn = False
+
+      # 1. Single-pass turn (clean_passes=1 < 2) without blinker -> must NOT enter TRACKING in auto mode
+      lat_e, lon_e = enu_to_latlon(0.0, -3.0, self.REF_LAT, self.REF_LON)
+      cmd1 = ctrl.step(RouteReplayObservation(
+        dt=0.02, mode="auto", lat_ready=True, v_ego=4.5,
+        yaw_rate_rad_s=0.0, current_curvature=0.0, steering_angle_deg=0.0,
+        left_blinker=False, right_blinker=False,
+        left_blindspot=False, right_blindspot=False,
+        driver_override=False, model_curvature=0.0, model_valid=True,
+        rear_lat=lat_e, rear_lon=lon_e, heading_deg=0.0,
+        hacc_m=0.4, gps_fused=True, pose_valid=True,
+      ))
+      assert cmd1.phase != RouteReplayPhase.TRACKING and cmd1.override_active is False
+
+      # 2. Promote right turn to clean_passes == 2 AND add a left turn at same intersection -> ambiguous -> refuses unblinkered auto!
+      t_r2 = _make_bank_turn(self.REF_LAT, self.REF_LON, in_hdg_deg=0.0, side=1, radius_m=12.0, ts=200.0)
+      t_l = _make_bank_turn(self.REF_LAT, self.REF_LON, in_hdg_deg=0.0, side=-1, radius_m=12.0, ts=210.0)
+      store.upsert_turn(t_r2)
+      store.upsert_turn(t_l)
+      ctrl._last_bank_query_t = -1e9
+      cmd2 = ctrl.step(RouteReplayObservation(
+        dt=0.02, mode="auto", lat_ready=True, v_ego=4.5,
+        yaw_rate_rad_s=0.0, current_curvature=0.0, steering_angle_deg=0.0,
+        left_blinker=False, right_blinker=False,
+        left_blindspot=False, right_blindspot=False,
+        driver_override=False, model_curvature=0.0, model_valid=True,
+        rear_lat=lat_e, rear_lon=lon_e, heading_deg=0.0,
+        hacc_m=0.4, gps_fused=True, pose_valid=True,
+      ))
+      assert cmd2.phase != RouteReplayPhase.TRACKING and cmd2.override_active is False
+
+    # 3. Strictly ONE ready turn with clean_passes >= 2 -> auto enters TRACKING without blinker!
+    with tempfile.TemporaryDirectory() as tmp:
+      bank_dir = Path(tmp) / "turn_bank"
+      store = TurnBankStore(bank_dir=bank_dir)
+      store.upsert_turn(_make_bank_turn(self.REF_LAT, self.REF_LON, in_hdg_deg=0.0, side=1, radius_m=12.0, ts=100.0))
+      store.upsert_turn(_make_bank_turn(self.REF_LAT, self.REF_LON, in_hdg_deg=0.0, side=1, radius_m=12.0, ts=200.0))
+      ctrl = RouteReplayController(
+        routes_dir=Path(tmp) / "routes",
+        state_path=Path(tmp) / "state.json",
+        bank_dir=bank_dir,
+        async_io=False,
+      )
+      ctrl.mode = "auto"
+      ctrl.source_mode = "bank"
+      ctrl.auto_learn = False
+      lat_e, lon_e = enu_to_latlon(0.0, -3.0, self.REF_LAT, self.REF_LON)
+      cmd3 = ctrl.step(RouteReplayObservation(
+        dt=0.02, mode="auto", lat_ready=True, v_ego=4.5,
+        yaw_rate_rad_s=0.0, current_curvature=0.0, steering_angle_deg=0.0,
+        left_blinker=False, right_blinker=False,
+        left_blindspot=False, right_blindspot=False,
+        driver_override=False, model_curvature=0.0, model_valid=True,
+        rear_lat=lat_e, rear_lon=lon_e, heading_deg=0.0,
+        hacc_m=0.4, gps_fused=True, pose_valid=True,
+      ))
+      assert cmd3.phase == RouteReplayPhase.TRACKING and cmd3.override_active is True
+
+  def test_gate2_end_to_end_learn_replay_interrupt_converge(self):
+    """Gate 2 closed-loop Tesla dynamics: Pass 1 auto-learn -> Pass 2 blinker replay -> Pass 3 mid-turn tighten -> Pass 4 converged."""
+    with tempfile.TemporaryDirectory() as tmp:
+      bank_dir = Path(tmp) / "turn_bank"
+      routes_dir = Path(tmp) / "routes"
+      state_path = Path(tmp) / "state.json"
+
+      def _run_pass(
+        ctrl: RouteReplayController,
+        *,
+        manual_radius: float | None = None,
+        override_to_radius: float | None = None,
+        gps_lat_drift: float = 0.0,
+      ) -> dict:
+        dt = 0.02
+        e, n, hdg = 0.0, -35.0, 0.0
+        ekf_yaw = 0.0
+        k_act = 0.0
+        entered = False
+        done = False
+        yielded = False
+        saw_toast = ""
+        turn_peak_k = 0.0
+        manual_arc_done = 0.0
+        in_manual_arc = False
+        prev_lat_active = False
+
+        for _step in range(2500):
+          rlat, rlon = enu_to_latlon(e + gps_lat_drift, n, self.REF_LAT, self.REF_LON)
+          v = 5.0 if n < -5.0 else 4.2
+          brg = math.degrees(hdg) % 360.0
+
+          # Trigger mid-turn human override once car is 20 deg into the turn
+          do_override = False
+          if override_to_radius is not None and entered and not yielded and wrap_deg(brg) >= 20.0:
+            do_override = True
+
+          in_straight_exit = abs(wrap_deg(brg - 90.0)) < 10.0 and e > 10.0
+          cmd = ctrl.step(RouteReplayObservation(
+            dt=dt, mode="blinker", lat_ready=True, v_ego=v,
+            yaw_rate_rad_s=0.965 * v * k_act, current_curvature=k_act,
+            steering_angle_deg=-k_act * 2145.0,
+            left_blinker=False, right_blinker=(n >= -28.0 and not in_straight_exit),
+            left_blindspot=False, right_blindspot=False,
+            driver_override=do_override,
+            model_curvature=0.0 if in_straight_exit else 0.03,
+            model_valid=True,
+            rear_lat=rlat, rear_lon=rlon, heading_deg=brg,
+            hacc_m=0.40, gps_fused=True, pose_valid=True,
+            lane_y0_m=0.0 if n < -5.0 else None,
+            right_road_edge_y5=2.2, left_road_edge_y5=-3.5,
+            right_road_edge_std=0.5 if n < -5.0 else 2.5, left_road_edge_std=0.5,
+            vision_fp=_spatial_fp(e, n),
+            imu_yaw_rad=ekf_yaw,
+            lat_active=prev_lat_active,
+          ))
+          prev_lat_active = bool(cmd.override_active)
+          if cmd.toast:
+            saw_toast = cmd.toast
+
+          if cmd.phase == RouteReplayPhase.TRACKING:
+            entered = True
+            turn_peak_k = max(turn_peak_k, abs(cmd.desired_curvature))
+          elif cmd.phase == RouteReplayPhase.YIELDED:
+            yielded = True
+          elif entered and cmd.phase == RouteReplayPhase.DONE:
+            done = True
+
+          # Vehicle physics
+          if manual_radius is not None:
+            arc_len = 0.5 * math.pi * manual_radius
+            if n >= 0.0 and not in_manual_arc and manual_arc_done == 0.0:
+              in_manual_arc = True
+            if in_manual_arc:
+              target_k = 1.0 / manual_radius
+              manual_arc_done += v * dt
+              if manual_arc_done >= arc_len:
+                in_manual_arc = False
+            else:
+              target_k = 0.0
+          elif yielded and override_to_radius is not None:
+            rem_rad = max(0.0, wrap_rad(math.radians(90.0) - hdg))
+            target_k = (1.0 / override_to_radius) if rem_rad > math.radians(3.0) else 0.0
+          elif cmd.override_active:
+            target_k = cmd.desired_curvature
+          else:
+            target_k = 0.0
+
+          k_act += (dt / 0.30) * (1.14 * target_k - k_act) if cmd.override_active else (dt / 0.15) * (target_k - k_act)
+          mid = hdg + 0.5 * v * k_act * dt
+          e += v * math.sin(mid) * dt
+          n += v * math.cos(mid) * dt
+          hdg = (hdg + v * k_act * dt) % (2.0 * math.pi)
+          ekf_yaw = (ekf_yaw + 0.965 * v * k_act * dt) % (2.0 * math.pi)
+
+          if e > 36.0:
+            break
+
+        return {
+          "entered": entered,
+          "done": done,
+          "yielded": yielded,
+          "saw_toast": saw_toast,
+          "turn_peak_k": turn_peak_k,
+          "final_hdg": math.degrees(hdg) % 360.0,
+        }
+
+      # Pass 1: Brand-new street (empty Turn Bank), human drives 90 deg R=13.0 m turn -> auto-learned!
+      ctrl1 = RouteReplayController(routes_dir=routes_dir, state_path=state_path, bank_dir=bank_dir, async_io=False)
+      ctrl1.mode = "blinker"
+      ctrl1.source_mode = "bank"
+      ctrl1.auto_learn = True
+      p1 = _run_pass(ctrl1, manual_radius=13.0)
+      assert p1["entered"] is False
+      assert ctrl1.turn_bank.stats()["turns"] == 1
+      assert "SAVED" in p1["saw_toast"]
+
+      # Pass 2: Same street with +1.0 m GPS drift & right blinker -> automatically executes learned turn!
+      ctrl2 = RouteReplayController(routes_dir=routes_dir, state_path=state_path, bank_dir=bank_dir, async_io=False)
+      ctrl2.mode = "blinker"
+      ctrl2.source_mode = "bank"
+      ctrl2.auto_learn = True
+      p2 = _run_pass(ctrl2, gps_lat_drift=1.0)
+      assert p2["entered"] is True and p2["done"] is True
+      assert abs(wrap_deg(p2["final_hdg"] - 90.0)) < 5.0
+
+      # Pass 3: Driver interrupts mid-turn and tightens to R=9.0 m -> immediate YIELDED, bank updated!
+      ctrl3 = RouteReplayController(routes_dir=routes_dir, state_path=state_path, bank_dir=bank_dir, async_io=False)
+      ctrl3.mode = "blinker"
+      ctrl3.source_mode = "bank"
+      ctrl3.auto_learn = True
+      p3 = _run_pass(ctrl3, override_to_radius=9.0)
+      assert p3["entered"] is True and p3["yielded"] is True
+      assert "UPDATED" in p3["saw_toast"]
+
+      # Pass 4: Next drive replays the tighter corrected curve!
+      ctrl4 = RouteReplayController(routes_dir=routes_dir, state_path=state_path, bank_dir=bank_dir, async_io=False)
+      ctrl4.mode = "blinker"
+      ctrl4.source_mode = "bank"
+      ctrl4.auto_learn = True
+      p4 = _run_pass(ctrl4)
+      assert p4["entered"] is True and p4["done"] is True
+      assert p4["turn_peak_k"] > p2["turn_peak_k"] + 0.008
+
+  def test_source_mode_switch_and_multi_experience_vision_approach(self):
+    with tempfile.TemporaryDirectory() as tmp:
+      bank_dir = Path(tmp) / "turn_bank"
+      store = TurnBankStore(bank_dir=bank_dir)
+      # Save day + night experiences for the same corner
+      t_day = _make_bank_turn(self.REF_LAT, self.REF_LON, in_hdg_deg=0.0, side=1, radius_m=12.0, lighting_shift=0.0, hour_bucket="day", ts=100.0)
+      t_night = _make_bank_turn(self.REF_LAT, self.REF_LON, in_hdg_deg=0.0, side=1, radius_m=12.0, lighting_shift=3.1, hour_bucket="night", ts=200.0)
+      store.upsert_turn(t_day)
+      store.upsert_turn(t_night)
+
+      ctrl = RouteReplayController(
+        cfg=RouteReplayConfig(),
+        routes_dir=Path(tmp) / "routes",
+        state_path=Path(tmp) / "state.json",
+        bank_dir=bank_dir,
+        async_io=False,
+      )
+      ctrl.mode = "shadow"
+      ctrl.source_mode = "bank"
+      ctrl.auto_learn = False
+
+      # Drive approach at night with +2.0 m longitudinal GPS drift -> matches night vision experience!
+      lon_bias_end = 0.0
+      for k in range(30):
+        s_true = -21.0 + 0.6 * k
+        if s_true > -3.0:
+          break
+        lat_k, lon_k = enu_to_latlon(0.0, s_true + 2.0, self.REF_LAT, self.REF_LON)
+        cmd = ctrl.step(RouteReplayObservation(
+          dt=0.10, mode="shadow", lat_ready=True, v_ego=6.0,
+          yaw_rate_rad_s=0.0, current_curvature=0.0, steering_angle_deg=0.0,
+          left_blinker=False, right_blinker=True,
+          left_blindspot=False, right_blindspot=False,
+          driver_override=False, model_curvature=0.0, model_valid=True,
+          rear_lat=lat_k, rear_lon=lon_k, heading_deg=0.0,
+          hacc_m=0.4, gps_fused=True, pose_valid=True,
+          vision_fp=_spatial_fp(0.0, s_true, lighting_shift=3.1),
+        ))
+        lon_bias_end = cmd.lon_bias_m
+      assert lon_bias_end > 0.7, lon_bias_end
+
+      # Switching source_mode from bank -> route clears active turn cleanly
+      ctrl._apply_state({"mode": "shadow", "source_mode": "route", "auto_learn": False, "recording": False})
+      assert ctrl.source_mode == "route" and ctrl._active_turn is None
 
 
 if __name__ == "__main__":
