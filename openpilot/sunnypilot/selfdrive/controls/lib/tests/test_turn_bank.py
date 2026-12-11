@@ -797,6 +797,99 @@ class TestTurnBank(unittest.TestCase):
       ctrl._apply_state({"mode": "shadow", "source_mode": "route", "auto_learn": False, "recording": False})
       assert ctrl.source_mode == "route" and ctrl._active_turn is None
 
+  def test_renderer_bank_preview_and_toast_pills(self):
+    from openpilot.sunnypilot.selfdrive.controls.lib.turn_bank import (
+      HUD_COL_APPROACH,
+      HUD_COL_FOLLOW,
+      HUD_COL_REC,
+      HUD_COL_SHADOW,
+      HUD_COL_TRACK_CORE,
+      HUD_COL_WARN,
+      format_replay_pill,
+      is_replay_hud_visible,
+    )
+
+    now = 100.0
+    # OFF without toast is hidden; OFF with toast is visible
+    assert not is_replay_hud_visible({"t": now, "phase": "OFF", "toast": ""}, now)
+    assert is_replay_hud_visible({"t": now, "phase": "OFF", "toast": "SAVED NEW R"}, now)
+    # Stale payload is hidden even with toast
+    assert not is_replay_hud_visible({"t": now - 2.0, "phase": "OFF", "toast": "SAVED NEW R"}, now)
+
+    # Toast pill formatting
+    label, col, dot = format_replay_pill({"phase": "OFF", "toast": "SAVED NEW R"})
+    assert label == "SAVED NEW R" and col == HUD_COL_FOLLOW and not dot
+
+    label, col, dot = format_replay_pill({"phase": "FOLLOWING_ROUTE", "source_mode": "bank", "toast": "UPDATED R TURN"})
+    assert label == "UPDATED R TURN" and col == HUD_COL_FOLLOW and not dot
+
+    label, col, dot = format_replay_pill({"phase": "FOLLOWING_ROUTE", "source_mode": "bank", "toast": "BANK SHADOW R"})
+    assert label == "BANK SHADOW R" and col == HUD_COL_WARN and not dot
+
+    # Toast does NOT override active RECORDING or TRACKING pills
+    label, col, dot = format_replay_pill({
+      "phase": "RECORDING", "rec_dist_m": 1230.0, "rec_turns": 3, "toast": "SAVED NEW R",
+    })
+    assert label == "REC  1.23km  3T" and col == HUD_COL_REC and dot
+
+    label, col, dot = format_replay_pill({
+      "phase": "TRACKING", "mode": "blinker", "side": "RIGHT", "cte_m": 0.12, "toast": "SAVED NEW R",
+    })
+    assert label == "TRACK R  c+0.1m" and col == HUD_COL_TRACK_CORE and not dot
+
+    # Dual-slot unarmed bank preview (no ribbon pts)
+    label, col, dot = format_replay_pill({
+      "phase": "APPROACH", "mode": "blinker", "source_mode": "bank", "side": "RIGHT",
+      "dist_m": 28.0, "avail_r_m": 28.0, "avail_l_m": 34.0, "pts": [],
+    })
+    assert label == "BANK R 28m · L 34m" and col == HUD_COL_FOLLOW and not dot
+
+    # Single-slot unarmed bank previews
+    label, col, _ = format_replay_pill({
+      "phase": "APPROACH", "mode": "blinker", "source_mode": "bank", "side": "RIGHT",
+      "dist_m": 28.0, "avail_r_m": 28.0, "avail_l_m": None, "pts": [],
+    })
+    assert label == "BANK R 28m" and col == HUD_COL_FOLLOW
+
+    label, col, _ = format_replay_pill({
+      "phase": "APPROACH", "mode": "blinker", "source_mode": "bank", "side": "LEFT",
+      "dist_m": 34.0, "avail_r_m": None, "avail_l_m": 34.0, "pts": [],
+    })
+    assert label == "BANK L 34m" and col == HUD_COL_FOLLOW
+
+    # Armed bank approach (ribbon pts present) shows active BLINK / REPLAY pill
+    label, col, _ = format_replay_pill({
+      "phase": "APPROACH", "mode": "blinker", "source_mode": "bank", "side": "RIGHT",
+      "dist_m": 24.0, "avail_r_m": 24.0, "avail_l_m": 30.0, "pts": [[5.0, 0.0], [10.0, 0.5]],
+    })
+    assert label == "BLINK R  24m" and col == HUD_COL_APPROACH
+
+    # Shadow-only bank turn warns clearly
+    label, col, _ = format_replay_pill({
+      "phase": "APPROACH", "mode": "blinker", "source_mode": "bank", "side": "RIGHT",
+      "dist_m": 22.0, "shadow_only": True, "avail_r_m": 22.0, "pts": [],
+    })
+    assert label == "BANK SHADOW R  22m" and col == HUD_COL_WARN
+
+    # Bank following status
+    label, col, _ = format_replay_pill({
+      "phase": "FOLLOWING_ROUTE", "mode": "blinker", "source_mode": "bank", "bank_turns": 12,
+    })
+    assert label == "BANK  12T READY" and col == HUD_COL_FOLLOW
+
+    # Legacy saved-route pills unchanged
+    label, col, _ = format_replay_pill({
+      "phase": "APPROACH", "mode": "shadow", "source_mode": "route", "side": "RIGHT",
+      "dist_m": 28.0, "bias_m": 0.2, "lon_bias_m": -0.3,
+    })
+    assert label == "SHADOW R  28m  b+0.2 s-0.3" and col == HUD_COL_SHADOW
+
+    label, col, _ = format_replay_pill({"phase": "FOLLOWING_ROUTE", "mode": "blinker", "source_mode": "route"})
+    assert label == "REPLAY  ON ROUTE" and col == HUD_COL_FOLLOW
+
+    label, col, _ = format_replay_pill({"phase": "OFF_ROUTE", "mode": "blinker", "source_mode": "route"})
+    assert label == "REPLAY  OFF ROUTE" and col == HUD_COL_WARN
+
 
 if __name__ == "__main__":
   unittest.main()

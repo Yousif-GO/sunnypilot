@@ -2060,3 +2060,97 @@ class PassiveTurnHarvester:
         self._arc_had_replay_actuating = bool(replay_actuating)
         self._arc_had_override = bool(driver_override or self._interruption is not None)
 
+
+# =============================================================================
+# On-Road HUD Pill Formatting (pure, headless-testable, zero pyray dependency)
+# =============================================================================
+
+HUD_STALE_S = 0.75
+
+HUD_COL_REC = (240, 65, 65)
+HUD_COL_SHADOW = (85, 195, 255)
+HUD_COL_FOLLOW = (70, 215, 140)
+HUD_COL_APPROACH = (0, 210, 255)
+HUD_COL_APPROACH_CORE = (210, 250, 255)
+HUD_COL_TRACK = (165, 90, 255)
+HUD_COL_TRACK_CORE = (75, 255, 165)
+HUD_COL_WARN = (245, 175, 50)
+
+
+def is_replay_hud_visible(data: dict[str, Any] | None, now: float) -> bool:
+  """Return True if a HUD snapshot JSON is fresh and should render a pill/ribbon."""
+  if not isinstance(data, dict):
+    return False
+  t_pub = float(data.get("t", -math.inf))
+  if not math.isfinite(t_pub) or (now - t_pub) > HUD_STALE_S:
+    return False
+  phase = str(data.get("phase", "OFF"))
+  toast = str(data.get("toast", "")).strip()
+  return phase != "OFF" or bool(toast)
+
+
+def format_replay_pill(data: dict[str, Any]) -> tuple[str, tuple[int, int, int], bool]:
+  """Format the compact on-road HUD status pill: `(label, rgb_color, show_rec_dot)`."""
+  phase = str(data.get("phase", "OFF"))
+  mode = str(data.get("mode", "off"))
+  source_mode = str(data.get("source_mode", "route"))
+  side_s = str(data.get("side", "NONE"))
+  s_ch = "R" if side_s == "RIGHT" else ("L" if side_s == "LEFT" else "?")
+  dist_m = float(data.get("dist_m", 0.0))
+  cte_m = float(data.get("cte_m", 0.0))
+  bias_m = float(data.get("bias_m", 0.0))
+  lon_bias_m = float(data.get("lon_bias_m", 0.0))
+  toast = str(data.get("toast", "")).strip()
+  shadow_only = bool(data.get("shadow_only", False))
+  avail_r_m = data.get("avail_r_m")
+  avail_l_m = data.get("avail_l_m")
+  pts = data.get("pts") or ()
+
+  if phase == "RECORDING":
+    km = float(data.get("rec_dist_m", 0.0)) / 1000.0
+    turns = int(data.get("rec_turns", 0))
+    return f"REC  {km:.2f}km  {turns}T", HUD_COL_REC, True
+
+  if phase == "TRACKING":
+    if mode == "shadow":
+      return f"SHADOW {s_ch}  c{cte_m:+.1f}m", HUD_COL_SHADOW, False
+    return f"TRACK {s_ch}  c{cte_m:+.1f}m", HUD_COL_TRACK_CORE, False
+
+  if toast:
+    col = HUD_COL_WARN if "SHADOW" in toast else HUD_COL_FOLLOW
+    return toast, col, False
+
+  if phase == "APPROACH":
+    if mode == "shadow":
+      return f"SHADOW {s_ch}  {dist_m:.0f}m  b{bias_m:+.1f} s{lon_bias_m:+.1f}", HUD_COL_SHADOW, False
+    if source_mode == "bank" and shadow_only:
+      return f"BANK SHADOW {s_ch}  {dist_m:.0f}m", HUD_COL_WARN, False
+    if source_mode == "bank" and not pts:
+      if avail_r_m is not None and avail_l_m is not None:
+        return f"BANK R {float(avail_r_m):.0f}m · L {float(avail_l_m):.0f}m", HUD_COL_FOLLOW, False
+      if avail_r_m is not None:
+        return f"BANK R {float(avail_r_m):.0f}m", HUD_COL_FOLLOW, False
+      if avail_l_m is not None:
+        return f"BANK L {float(avail_l_m):.0f}m", HUD_COL_FOLLOW, False
+    prefix = "BLINK" if mode == "blinker" else "REPLAY"
+    return f"{prefix} {s_ch}  {dist_m:.0f}m", HUD_COL_APPROACH, False
+
+  if phase == "FOLLOWING_ROUTE":
+    if source_mode == "bank":
+      bank_turns = int(data.get("bank_turns", 0))
+      tag = "SHADOW" if mode == "shadow" else "BANK"
+      if bank_turns > 0:
+        return f"{tag}  {bank_turns}T READY", HUD_COL_FOLLOW, False
+      return f"{tag}  LEARNING", HUD_COL_FOLLOW, False
+    tag = "SHADOW" if mode == "shadow" else "REPLAY"
+    return f"{tag}  ON ROUTE", HUD_COL_FOLLOW, False
+
+  if phase == "DONE":
+    return f"REPLAY {s_ch}  DONE", HUD_COL_FOLLOW, False
+  if phase == "YIELDED":
+    return f"REPLAY {s_ch}  MANUAL", HUD_COL_WARN, False
+
+  tag = "SHADOW" if mode == "shadow" else "REPLAY"
+  return f"{tag}  OFF ROUTE", HUD_COL_WARN, False
+
+

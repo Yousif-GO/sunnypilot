@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import json
-import math
 from pathlib import Path
 import time
 from typing import Any
@@ -12,20 +11,19 @@ import pyray as rl
 
 from openpilot.selfdrive.ui.sunnypilot.onroad.map_turn_renderer import _project_ribbon_polygon
 from openpilot.sunnypilot.selfdrive.controls.lib.route_replay import ROUTE_REPLAY_HUD_PATH
+from openpilot.sunnypilot.selfdrive.controls.lib.turn_bank import (
+  HUD_COL_APPROACH as COL_APPROACH,
+  HUD_COL_APPROACH_CORE as COL_APPROACH_CORE,
+  HUD_COL_REC as COL_REC,
+  HUD_COL_SHADOW as COL_SHADOW,
+  HUD_COL_TRACK as COL_TRACK,
+  HUD_COL_TRACK_CORE as COL_TRACK_CORE,
+  format_replay_pill,
+  is_replay_hud_visible,
+)
 from openpilot.system.ui.lib.application import FontWeight, gui_app
 from openpilot.system.ui.lib.shader_polygon import draw_polygon
 from openpilot.system.ui.lib.text_measure import measure_text_cached
-
-HUD_STALE_S = 0.75
-
-COL_REC = (240, 65, 65)
-COL_SHADOW = (85, 195, 255)
-COL_FOLLOW = (70, 215, 140)
-COL_APPROACH = (0, 210, 255)
-COL_APPROACH_CORE = (210, 250, 255)
-COL_TRACK = (165, 90, 255)
-COL_TRACK_CORE = (75, 255, 165)
-COL_WARN = (245, 175, 50)
 
 
 class RouteReplayRenderer:
@@ -50,12 +48,7 @@ class RouteReplayRenderer:
       return None
 
     data = self._data
-    if not isinstance(data, dict):
-      return None
-    t_pub = float(data.get("t", -math.inf))
-    if not math.isfinite(t_pub) or (time.monotonic() - t_pub) > HUD_STALE_S:
-      return None
-    if str(data.get("phase", "OFF")) == "OFF":
+    if not is_replay_hud_visible(data, time.monotonic()):
       return None
     return data
 
@@ -82,37 +75,7 @@ class RouteReplayRenderer:
     )
 
   def _pill_style(self, data: dict[str, Any]) -> tuple[str, tuple[int, int, int], bool]:
-    phase = str(data.get("phase", "OFF"))
-    mode = str(data.get("mode", "off"))
-    side_s = str(data.get("side", "NONE"))
-    s_ch = "R" if side_s == "RIGHT" else ("L" if side_s == "LEFT" else "?")
-    dist_m = float(data.get("dist_m", 0.0))
-    cte_m = float(data.get("cte_m", 0.0))
-    bias_m = float(data.get("bias_m", 0.0))
-    lon_bias_m = float(data.get("lon_bias_m", 0.0))
-
-    if phase == "RECORDING":
-      km = float(data.get("rec_dist_m", 0.0)) / 1000.0
-      turns = int(data.get("rec_turns", 0))
-      return f"REC  {km:.2f}km  {turns}T", COL_REC, True
-    if phase == "APPROACH":
-      if mode == "shadow":
-        return f"SHADOW {s_ch}  {dist_m:.0f}m  b{bias_m:+.1f} s{lon_bias_m:+.1f}", COL_SHADOW, False
-      prefix = "BLINK" if mode == "blinker" else "REPLAY"
-      return f"{prefix} {s_ch}  {dist_m:.0f}m", COL_APPROACH, False
-    if phase == "TRACKING":
-      if mode == "shadow":
-        return f"SHADOW {s_ch}  c{cte_m:+.1f}m", COL_SHADOW, False
-      return f"TRACK {s_ch}  {cte_m:+.1f}m", COL_TRACK_CORE, False
-    if phase == "FOLLOWING_ROUTE":
-      tag = "SHADOW" if mode == "shadow" else "REPLAY"
-      return f"{tag}  ON ROUTE", COL_FOLLOW, False
-    if phase == "DONE":
-      return f"REPLAY {s_ch}  DONE", COL_FOLLOW, False
-    if phase == "YIELDED":
-      return f"REPLAY {s_ch}  MANUAL", COL_WARN, False
-    tag = "SHADOW" if mode == "shadow" else "REPLAY"
-    return f"{tag}  OFF ROUTE", COL_WARN, False
+    return format_replay_pill(data)
 
   def draw(self, rect: rl.Rectangle) -> None:
     data = self._poll_snapshot()
