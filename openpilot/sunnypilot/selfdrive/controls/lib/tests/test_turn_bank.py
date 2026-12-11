@@ -890,6 +890,37 @@ class TestTurnBank(unittest.TestCase):
     label, col, _ = format_replay_pill({"phase": "OFF_ROUTE", "mode": "blinker", "source_mode": "route"})
     assert label == "REPLAY  OFF ROUTE" and col == HUD_COL_WARN
 
+  def test_cli_import_routes_to_turn_bank(self):
+    from tools.scripts.import_routes_to_turn_bank import import_routes_dir
+
+    with tempfile.TemporaryDirectory() as tmp:
+      routes_dir = Path(tmp) / "routes"
+      bank_dir = Path(tmp) / "turn_bank"
+      samples_a = _make_turn_samples(self.REF_LAT, self.REF_LON, in_hdg_deg=0.0, side=1, radius_m=12.0)
+      samples_b = _make_turn_samples(self.REF_LAT, self.REF_LON, in_hdg_deg=0.0, side=1, radius_m=11.0)
+      samples_c = _make_turn_samples(self.REF_LAT, self.REF_LON, in_hdg_deg=0.0, side=-1, radius_m=12.0)
+
+      ra = build_recorded_route(samples_a, name="commute_a", created_at=100.0)
+      rb = build_recorded_route(samples_b, name="commute_b", created_at=200.0)
+      rc = build_recorded_route(samples_c, name="commute_c", created_at=300.0)
+      assert ra is not None and rb is not None and rc is not None
+      save_route_atomic(ra, routes_dir)
+      save_route_atomic(rb, routes_dir)
+      save_route_atomic(rc, routes_dir)
+
+      summary = import_routes_dir(routes_dir, bank_dir)
+      assert summary["routes_processed"] == 3, summary
+      assert summary["raw_turns_seen"] == 3, summary
+      assert summary["bank_turns"] == 2, summary  # r_a and r_b deduplicated/merged into 1 R turn, r_c is 1 L turn
+      assert summary["bank_cells"] >= 1, summary
+
+      store = TurnBankStore(bank_dir=bank_dir)
+      ego_lat, ego_lon = enu_to_latlon(0.0, -18.0, self.REF_LAT, self.REF_LON)
+      slot_r, slot_l = store.query_upcoming_turns(ego_lat, ego_lon, 0.0)
+      assert slot_r is not None and slot_l is not None
+      assert slot_r[0].clean_passes >= 2
+      assert slot_l[0].clean_passes == 1
+
 
 if __name__ == "__main__":
   unittest.main()

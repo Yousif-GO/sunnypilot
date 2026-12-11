@@ -67,7 +67,7 @@ class ReplayLayoutMici(NavScroller):
   def __init__(self):
     super().__init__()
     self.focused_widget = None
-    self._bank_store = TurnBankStore(auto_migrate=False)
+    self._bank_store = TurnBankStore()
     self._last_bank_poll_t = -10.0
     self._last_bank_gen = -1
     self._last_save_seq = -1
@@ -280,7 +280,7 @@ class ReplayLayoutMici(NavScroller):
     icon = gui_app.texture("icons_mici/settings/device/reboot.png", 54, 64)
 
     def _do_rollback():
-      self._bank_store.rollback_last()
+      self._bank_store.rollback_last_update()
       self._sync_ui_from_disk(force=True)
 
     gui_app.push_widget(BigConfirmationDialog(f"{tr('slide to')}\n{tr('rollback turn')}", icon, _do_rollback))
@@ -291,7 +291,7 @@ class ReplayLayoutMici(NavScroller):
     icon = gui_app.texture("icons_mici/settings/network/new/trash.png", 54, 64)
 
     def _do_clear():
-      self._bank_store.clear()
+      self._bank_store.clear_bank()
       self._sync_ui_from_disk(force=True)
 
     gui_app.push_widget(BigConfirmationDialog(f"{tr('slide to')}\n{tr('clear turn bank')}", icon, _do_clear, red=True))
